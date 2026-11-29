@@ -679,6 +679,78 @@ def _render_console_summary(summary: EvalSummary, console: Console | None = None
         out.print(issues)
 
 
+OFFLINE_REPORT_BEGIN = "<!-- OFFLINE_REPORT_BEGIN -->"
+OFFLINE_REPORT_END = "<!-- OFFLINE_REPORT_END -->"
+
+
+def render_offline_report_block(summary: EvalSummary) -> str:
+    """Render the deterministic offline benchmark block wrapped by report sync markers."""
+    lines = [
+        f"### Tier 1 — Offline Deterministic (`{summary.total_cases}` cases)",
+        "",
+        f"- **Dataset SHA-256:** `{summary.dataset_sha256 or 'in-memory'}`",
+        "",
+        "| Metric | Value |",
+        "| --- | ---: |",
+        f"| Routing Accuracy | {summary.routing_accuracy * 100:.2f}% |",
+        f"| Package Precision | {summary.package_precision * 100:.2f}% |",
+        f"| Package Recall | {summary.package_recall * 100:.2f}% |",
+        f"| Package F1 | {summary.package_f1 * 100:.2f}% |",
+        f"| Version Probe Accuracy | {summary.probe_accuracy * 100:.2f}% |",
+        f"| Quote Grounding Rate | {summary.quote_grounding_rate * 100:.2f}% |",
+        f"| Hallucination Escape Rate | {summary.hallucination_escape_rate * 100:.2f}% |",
+        f"| Marketing Trap False-Positive Rate | {summary.false_positive_trap_rate * 100:.2f}% |",
+        "",
+        "| Expected \\ Actual | `auto` | `triage` | `drop` |",
+        "| --- | ---: | ---: | ---: |",
+    ]
+    for expected in ROUTING_LABELS:
+        row = summary.confusion_matrix.get(expected, {})
+        lines.append(
+            f"| `{expected}` | {row.get('auto', 0)} | "
+            f"{row.get('triage', 0)} | {row.get('drop', 0)} |"
+        )
+    lines.extend(
+        [
+            "",
+            "| Case ID | Expected -> Actual | PURLs (TP/FP/FN) | Probes | Escape | Notes |",
+            "| --- | --- | --- | --- | --- | --- |",
+        ]
+    )
+    for item in summary.case_results:
+        status = "OK" if item.routing_match and not item.hallucination_escaped else "MISMATCH"
+        note = item.error or ("; ".join(item.reasons[:2]) if item.reasons else status)
+        note_clean = note.replace("|", "\\|").replace("\n", " ")[:140]
+        lines.append(
+            f"| `{item.case_id}` | `{item.expected_routing.value}` -> "
+            f"`{item.actual_routing.value}` | {item.true_positives}/{item.false_positives}/"
+            f"{item.false_negatives} | {item.probe_passed}/{item.probe_total} | "
+            f"{'YES' if item.hallucination_escaped else 'no'} | {note_clean} |"
+        )
+    return "\n".join(lines)
+
+
+def sync_offline_report(summary: EvalSummary, report_path: Path) -> None:
+    """Update the ``OFFLINE_REPORT_BEGIN``/``OFFLINE_REPORT_END`` block in ``report_path``."""
+    safe_report = _ensure_safe_output_path(report_path)
+    content = safe_report.read_text(encoding="utf-8")
+    begin_idx = content.find(OFFLINE_REPORT_BEGIN)
+    end_idx = content.find(OFFLINE_REPORT_END)
+    if begin_idx == -1 or end_idx == -1 or end_idx <= begin_idx:
+        raise ValueError(
+            f"{safe_report} must contain {OFFLINE_REPORT_BEGIN!r} before {OFFLINE_REPORT_END!r}."
+        )
+    block = render_offline_report_block(summary)
+    updated = (
+        content[: begin_idx + len(OFFLINE_REPORT_BEGIN)]
+        + "\n\n"
+        + block
+        + "\n\n"
+        + content[end_idx:]
+    )
+    safe_report.write_text(updated, encoding="utf-8")
+
+
 def _write_optional_outputs(
     summary: EvalSummary,
     *,
@@ -758,6 +830,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Write a GitHub-flavored Markdown report to the specified path.",
     )
+    parser.add_argument(
+        "--sync-report",
+        type=Path,
+        default=None,
+        help="Update the marked offline report block inside an existing Markdown file.",
+    )
     return parser
 
 
@@ -798,6 +876,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 output_json=args.output_json,
                 output_markdown=args.output_markdown,
             )
+            if args.sync_report is not None:
+                sync_offline_report(summary, args.sync_report)
         except (OSError, ValueError) as exc:
             console.print(f"[red]Failed to write benchmark report: {exc}[/red]")
             return 2

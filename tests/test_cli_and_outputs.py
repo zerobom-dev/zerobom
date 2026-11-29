@@ -172,6 +172,93 @@ class TestPipelineOrchestration:
         with pytest.raises(ValueError, match="Invalid OSV JSON"):
             load_osv_advisories(bad_file)
 
+    def test_scan_osv_reads_real_external_osv_records_skips_withdrawn_and_sorts_ranges(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        ext_dir = Path(__file__).resolve().parent / "fixtures" / "osv_external"
+        sbom_path = tmp_path / "ext_sbom.cdx.json"
+        _write_json(
+            sbom_path,
+            {
+                "bomFormat": "CycloneDX",
+                "specVersion": "1.5",
+                "components": [
+                    {
+                        "name": "requests",
+                        "version": "2.30.0",
+                        "purl": "pkg:pypi/requests@2.30.0",
+                    },
+                    {
+                        "name": "@babel/traverse",
+                        "version": "7.23.0",
+                        "purl": "pkg:npm/%40babel/traverse@7.23.0",
+                    },
+                    {
+                        "name": "golang.org/x/net",
+                        "version": "1.7.0",
+                        "purl": "pkg:golang/golang.org/x/net@1.7.0",
+                    },
+                ],
+            },
+        )
+        json_out = tmp_path / "ext_scan.json"
+        res = RUNNER.invoke(
+            cli.app,
+            [
+                "scan",
+                "--osv",
+                str(ext_dir),
+                "--sbom",
+                str(sbom_path),
+                "--json-out",
+                str(json_out),
+            ],
+        )
+        # Expect exit 1 for vulnerable hits in requests & @babel/traverse, NOT 2 (validation error).
+        assert res.exit_code == 1, res.output
+        report = json.loads(json_out.read_text(encoding="utf-8"))
+        by_id = {item["osv"]["id"]: item for item in report["results"] if item["osv"] is not None}
+
+        # PYSEC-2026-90001 (no purl, with severity/credits/ecosystem_specific) -> matched requests.
+        assert len(by_id["PYSEC-2026-90001"]["matches"]) == 1
+        # GHSA-2222-3333-4444 (omitted published, summary, purl) -> matched @babel/traverse.
+        assert len(by_id["GHSA-2222-3333-4444"]["matches"]) == 1
+        # GO-2026-0042 (GIT repo ignored, unsorted events) -> 1.7.0 is NOT affected.
+        assert by_id["GO-2026-0042"]["matches"] == []
+        # OSV-2026-WITHDRAWN -> skipped_reason recorded cleanly without matching requests!
+        withdrawn_items = [item for item in report["results"] if item["osv"] is None]
+        assert len(withdrawn_items) == 1
+        assert "withdrawn" in withdrawn_items[0]["skipped_reason"].lower()
+
+        # OSV v1.7 `upstream` field is also accepted by lenient consumer input.
+        v17_file = tmp_path / "osv_v17.json"
+        _write_json(
+            v17_file,
+            {
+                "schema_version": "1.7.0",
+                "id": "OSV-2026-UPSTREAM1",
+                "modified": "2026-05-01T00:00:00Z",
+                "upstream": ["GHSA-1111-2222-3333"],
+                "affected": [
+                    {
+                        "package": {"ecosystem": "PyPI", "name": "requests"},
+                        "ranges": [
+                            {
+                                "type": "ECOSYSTEM",
+                                "events": [{"introduced": "0"}, {"fixed": "2.31.0"}],
+                            }
+                        ],
+                    }
+                ],
+            },
+        )
+        res_v17 = RUNNER.invoke(
+            cli.app,
+            ["scan", "--osv", str(v17_file), "--sbom", str(sbom_path)],
+        )
+        assert res_v17.exit_code == 1, res_v17.output
+
 
 # ---------------------------------------------------------------------------
 # 2. Output Formatters (SARIF 2.1.0, JSON, Rich Markup Safety)
@@ -1084,3 +1171,232 @@ class TestCliCommands:
             sarif_log["runs"][0]["tool"]["driver"]["informationUri"]
             == "https://github.com/zerobom-dev/zerobom"
         )
+
+    def test_watch_cli_isolates_feed_and_extractor_failures_and_retries_outbox(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        sbom_path = tmp_path / "sbom.cdx.json"
+        _write_json(
+            sbom_path,
+            {
+                "bomFormat": "CycloneDX",
+                "specVersion": "1.5",
+                "components": [
+                    {
+                        "name": "requests",
+                        "version": "2.30.0",
+                        "purl": "pkg:pypi/requests@2.30.0",
+                    }
+                ],
+            },
+        )
+        feeds_yaml = tmp_path / "sources.yaml"
+        feeds_yaml.write_text(
+            "\n".join(
+                [
+                    "version: 1",
+                    "feeds:",
+                    "  - name: Blocked Feed",
+                    "    url: https://blocked.example.org/rss.xml",
+                    "    tier: tier_1",
+                    "  - name: Healthy Feed",
+                    "    url: https://healthy.example.org/rss.xml",
+                    "    tier: tier_1",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        rss_healthy = b"""<?xml version="1.0"?>
+        <rss version="2.0"><channel><title>Healthy</title>
+          <item><title>Requests One</title><link>https://healthy.example.org/p1</link></item>
+          <item><title>Requests Two</title><link>https://healthy.example.org/p2</link></item>
+          <item><title>Requests Three</title><link>https://healthy.example.org/p3</link></item>
+        </channel></rss>"""
+        bodies = {
+            "https://healthy.example.org/p1": (
+                b"Security advisory: Python requests versions prior to 2.31.0 allow leak one."
+            ),
+            "https://healthy.example.org/p2": (
+                b"Security advisory: Python requests versions prior to 2.31.0 allow leak two."
+            ),
+            "https://healthy.example.org/p3": (
+                b"Security advisory: Python requests versions prior to 2.31.0 allow leak three."
+            ),
+        }
+        webhook_status = [503]
+        webhook_deliveries: list[str] = []
+        feed_not_modified = [False]
+
+        def http_handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if url == "https://blocked.example.org/rss.xml":
+                return httpx.Response(403, content=b"Forbidden")
+            if url == "https://healthy.example.org/rss.xml":
+                if feed_not_modified[0]:
+                    return httpx.Response(304)
+                return httpx.Response(
+                    200, headers={"Content-Type": "application/xml"}, content=rss_healthy
+                )
+            if url in bodies:
+                return httpx.Response(
+                    200,
+                    headers={"Content-Type": "text/plain", "ETag": f'"{url.rsplit("/", 1)[-1]}"'},
+                    content=bodies[url],
+                )
+            if url == "https://hooks.example.org/alert":
+                if webhook_status[0] >= 500:
+                    return httpx.Response(webhook_status[0], json={"error": "unavailable"})
+                payload = json.loads(request.content.decode("utf-8"))
+                webhook_deliveries.append(str(payload["advisory_id"]))
+                return httpx.Response(200, json={"ok": True})
+            return httpx.Response(404)
+
+        mock_client = httpx.Client(transport=httpx.MockTransport(http_handler))
+
+        class _FailSecondExtractor:
+            model_name = "mock-watch-isolated"
+            prompt_version = "v1.5"
+
+            def __init__(self) -> None:
+                self.calls: list[str] = []
+
+            def __enter__(self) -> _FailSecondExtractor:
+                return self
+
+            def __exit__(self, *_: object) -> None:
+                return None
+
+            def extract(self, article: RawArticle, *, known_aliases: Any = ()) -> ExtractedAdvisory:
+                del known_aliases
+                self.calls.append(article.url)
+                is_first_p2 = (
+                    article.url.endswith("/p2")
+                    and len([u for u in self.calls if u.endswith("/p2")]) == 1
+                )
+                if is_first_p2:
+                    raise ExtractionError("Simulated LLM failure on 2nd article")
+                suffix = article.url.rsplit("/", 1)[-1]
+                tail = {"p1": "one", "p2": "two", "p3": "three"}[suffix]
+                return ExtractedAdvisory(
+                    article_url=article.url,
+                    title=article.title,
+                    summary=f"Requests < 2.31.0 ({tail})",
+                    claims=(
+                        ExtractedPackageClaim(
+                            raw_package_name="requests",
+                            ecosystem="pypi",
+                            version_constraints=(
+                                VersionConstraint(introduced="0", fixed="2.31.0"),
+                            ),
+                            evidence_quote=(
+                                f"Python requests versions prior to 2.31.0 allow leak {tail}."
+                            ),
+                        ),
+                    ),
+                )
+
+        extractor = _FailSecondExtractor()
+        monkeypatch.setattr(
+            cli,
+            "_create_fetcher",
+            lambda: SafeHttpFetcher(client=mock_client, dns_resolver=_public_dns),
+        )
+        monkeypatch.setattr(cli, "_create_extractor", lambda: extractor)
+
+        from zerobom import outputs as outputs_pkg
+
+        def _webhook_factory(
+            url: str,
+            *,
+            signing_secret: str | None = None,
+            allow_private_targets: bool = False,
+        ) -> outputs_pkg.WebhookNotifier:
+            return outputs_pkg.WebhookNotifier(
+                url,
+                signing_secret=signing_secret,
+                allow_private_targets=allow_private_targets,
+                dns_resolver=_public_dns,
+                http_client=mock_client,
+            )
+
+        monkeypatch.setattr(cli, "WebhookNotifier", _webhook_factory)
+
+        state_db = tmp_path / "watch_outbox.sqlite"
+        json_out1 = tmp_path / "watch_run1.json"
+
+        # Run 1: feed 1 returns 403, article 2 fails extraction, webhook returns 503.
+        # Articles 1 & 3 are still marked seen and queued in delivery_outbox.
+        res1 = RUNNER.invoke(
+            cli.app,
+            [
+                "watch",
+                "--feeds",
+                str(feeds_yaml),
+                "--sbom",
+                str(sbom_path),
+                "--state-db",
+                str(state_db),
+                "--webhook-url",
+                "https://hooks.example.org/alert",
+                "--json-out",
+                str(json_out1),
+                "--no-fail-on-hits",
+            ],
+        )
+        assert res1.exit_code == cli.EXIT_PARTIAL_FAILURE, res1.output
+        report1 = json.loads(json_out1.read_text(encoding="utf-8"))
+        assert [r["article_url"] for r in report1["results"]] == [
+            "https://healthy.example.org/p1",
+            "https://healthy.example.org/p3",
+        ]
+        assert webhook_deliveries == []
+
+        store = IngestStateStore(state_db)
+        assert store.get("https://healthy.example.org/p1") is not None
+        assert store.get("https://healthy.example.org/p2") is None
+        assert store.get("https://healthy.example.org/p3") is not None
+        assert len(store.pending_deliveries()) == 2
+
+        # Run 2: fix webhook (200 OK) and healthy feed (blocking p2? Keep healthy, let p2 retry!).
+        webhook_status[0] = 200
+        # Keep only healthy feed active on Run 2 so partial feed error is cleared.
+        feeds_yaml.write_text(
+            "\n".join(
+                [
+                    "version: 1",
+                    "feeds:",
+                    "  - name: Healthy Feed",
+                    "    url: https://healthy.example.org/rss.xml",
+                    "    tier: tier_1",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        res2 = RUNNER.invoke(
+            cli.app,
+            [
+                "watch",
+                "--feeds",
+                str(feeds_yaml),
+                "--sbom",
+                str(sbom_path),
+                "--state-db",
+                str(state_db),
+                "--webhook-url",
+                "https://hooks.example.org/alert",
+                "--no-fail-on-hits",
+            ],
+        )
+        assert res2.exit_code == cli.EXIT_OK, res2.output
+        # Outbox retried p1 & p3 without re-calling extractor on p1/p3, plus p2 succeeded once!
+        assert extractor.calls == [
+            "https://healthy.example.org/p1",
+            "https://healthy.example.org/p2",
+            "https://healthy.example.org/p3",
+            "https://healthy.example.org/p2",
+        ]
+        assert len(webhook_deliveries) == 3
+        assert store.pending_deliveries() == ()
+        mock_client.close()

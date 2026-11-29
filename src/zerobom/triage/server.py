@@ -18,6 +18,7 @@ from urllib.parse import parse_qs
 
 import httpx
 
+from zerobom._net import create_pinned_httpx_client
 from zerobom.backends import BackendError, SbomParseError
 from zerobom.backends._http import validate_bounded_int, validate_timeout_seconds
 from zerobom.ingest.fetcher import DnsResolver, default_dns_resolver
@@ -105,7 +106,12 @@ def post_slack_response_url(
             backend_name="slack_response",
         )
 
-    with httpx.Client(timeout=timeout_seconds, follow_redirects=False, trust_env=False) as client:
+    with create_pinned_httpx_client(
+        timeout=timeout_seconds,
+        dns_resolver=dns_resolver,
+        allowed_hosts=allowed_hosts,
+        on_blocked=AlertDeliveryError,
+    ) as client:
         return _post_json_webhook(
             client,
             validated_url,

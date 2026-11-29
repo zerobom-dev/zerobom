@@ -9,6 +9,7 @@ from typing import Any
 
 import httpx
 
+from zerobom._net import create_pinned_httpx_client
 from zerobom.backends import BackendError
 from zerobom.backends._http import validate_timeout_seconds
 from zerobom.ingest.fetcher import DnsResolver, default_dns_resolver
@@ -364,10 +365,11 @@ class SlackNotifier:
             self._client = http_client
             self._owns_client = False
         else:
-            self._client = httpx.Client(
+            self._client = create_pinned_httpx_client(
                 timeout=self._timeout_seconds,
-                follow_redirects=False,
-                trust_env=False,
+                dns_resolver=self._dns_resolver,
+                allowed_hosts=self._allowed_hosts,
+                on_blocked=AlertDeliveryError,
             )
             self._owns_client = True
 

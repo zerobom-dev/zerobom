@@ -3,16 +3,35 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 from collections.abc import Mapping
 from datetime import UTC, datetime
-from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from zerobom.models import PipelineOutcome, RoutingDecision, StrictModel
+from zerobom.models import (
+    PipelineOutcome,
+    RoutingDecision,
+    StrictModel,
+)
+from zerobom.models import (
+    TriageStatus as TriageStatus,
+)
 from zerobom.outputs.webhook import extract_verified_quotes
+
+CURRENT_TRIAGE_SCHEMA_VERSION = 1
+
+
+def _harden_sqlite_permissions(db_path: Path) -> None:
+    """Restrict SQLite database and journal files to owner read/write (0o600) on POSIX."""
+    if os.name != "posix":
+        return
+    for candidate in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
+        if candidate.exists():
+            candidate.chmod(0o600)
+
 
 _TRIAGE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _SAFE_CHANNEL_RE = re.compile(r"^[a-z0-9_.-]{1,64}$")
@@ -24,14 +43,6 @@ class TriageError(RuntimeError):
 
 class TriageNotFoundError(TriageError):
     """Raised when a requested triage item ID does not exist in the queue store."""
-
-
-class TriageStatus(StrEnum):
-    """Lifecycle states of a queued human-triage advisory."""
-
-    PENDING = "pending"
-    APPROVED = "approved"
-    REJECTED = "rejected"
 
 
 class TriageRecord(StrictModel):
@@ -147,42 +158,56 @@ class TriageQueueStore:
         try:
             conn.execute("PRAGMA journal_mode = WAL")
             with conn:
-                conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS triage_items (
-                        triage_id TEXT PRIMARY KEY,
-                        advisory_id TEXT NOT NULL,
-                        article_url TEXT NOT NULL,
-                        source_name TEXT NOT NULL,
-                        title TEXT NOT NULL,
-                        composite_score REAL NOT NULL,
-                        status TEXT NOT NULL,
-                        osv_json TEXT NOT NULL,
-                        credibility_json TEXT NOT NULL,
-                        evidence_quote TEXT,
-                        notification_digest TEXT,
-                        notified_at TEXT,
-                        created_at TEXT NOT NULL,
-                        updated_at TEXT NOT NULL,
-                        decided_at TEXT,
-                        decided_by TEXT,
-                        decision_note TEXT,
-                        last_match_count INTEGER,
-                        last_matches_json TEXT
+                version_row = conn.execute("PRAGMA user_version").fetchone()
+                version = int(version_row[0]) if version_row is not None else 0
+                if version < 1:
+                    conn.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS triage_items (
+                            triage_id TEXT PRIMARY KEY,
+                            advisory_id TEXT NOT NULL,
+                            article_url TEXT NOT NULL,
+                            source_name TEXT NOT NULL,
+                            title TEXT NOT NULL,
+                            composite_score REAL NOT NULL,
+                            status TEXT NOT NULL,
+                            osv_json TEXT NOT NULL,
+                            credibility_json TEXT NOT NULL,
+                            evidence_quote TEXT,
+                            notification_digest TEXT,
+                            notified_at TEXT,
+                            created_at TEXT NOT NULL,
+                            updated_at TEXT NOT NULL,
+                            decided_at TEXT,
+                            decided_by TEXT,
+                            decision_note TEXT,
+                            last_match_count INTEGER,
+                            last_matches_json TEXT
+                        )
+                        """
                     )
-                    """
-                )
-                conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS triage_notifications (
-                        triage_id TEXT NOT NULL,
-                        channel TEXT NOT NULL,
-                        digest TEXT NOT NULL,
-                        notified_at TEXT NOT NULL,
-                        PRIMARY KEY (triage_id, channel)
+                    conn.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS triage_notifications (
+                            triage_id TEXT NOT NULL,
+                            channel TEXT NOT NULL,
+                            digest TEXT NOT NULL,
+                            notified_at TEXT NOT NULL,
+                            PRIMARY KEY (triage_id, channel)
+                        )
+                        """
                     )
-                    """
-                )
+                    conn.execute(f"PRAGMA user_version = {CURRENT_TRIAGE_SCHEMA_VERSION}")
+        finally:
+            conn.close()
+        _harden_sqlite_permissions(self._db_path)
+
+    def schema_version(self) -> int:
+        """Return the current SQLite ``PRAGMA user_version`` integer."""
+        conn = self._connect()
+        try:
+            row = conn.execute("PRAGMA user_version").fetchone()
+            return int(row[0]) if row is not None else 0
         finally:
             conn.close()
 

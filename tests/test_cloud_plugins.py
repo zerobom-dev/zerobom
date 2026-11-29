@@ -39,6 +39,7 @@ from zerobom_aws import AwsSecurityHubBackend, S3SbomBackend
 from zerobom_azure import AzureBlobSbomBackend, AzureResourceGraphBackend
 from zerobom_gcp import GcpArtifactAnalysisBackend, GcsSbomBackend
 
+pytestmark = pytest.mark.repo_only
 PUBLISHED_AT = datetime(2026, 7, 1, 12, 0, 0, tzinfo=UTC)
 
 

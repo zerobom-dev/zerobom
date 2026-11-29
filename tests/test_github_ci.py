@@ -621,6 +621,7 @@ class TestMultiSinkCliOutputs:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.repo_only
 class TestWorkflowDefinitions:
     def test_composite_action_yml_valid_and_injection_safe(self) -> None:
         action_path = REPO_ROOT / "action.yml"
@@ -639,9 +640,12 @@ class TestWorkflowDefinitions:
             "upload-sarif",
             "create-github-issues",
             "fail-on-hits",
+            "fail-on-partial-error",
             "zerobom-version",
         ):
             assert required_input in data["inputs"]
+
+        assert data["inputs"]["fail-on-partial-error"]["default"] == "false"
 
         assert data["inputs"]["json-out"]["default"].startswith(".zerobom-reports/")
         assert data["inputs"]["sarif-out"]["default"].startswith(".zerobom-reports/")

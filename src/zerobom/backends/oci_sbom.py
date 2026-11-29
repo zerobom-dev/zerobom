@@ -16,6 +16,7 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
+from zerobom._net import create_pinned_httpx_client
 from zerobom.backends._http import (
     DEFAULT_API_TIMEOUT_SECONDS,
     DEFAULT_MAX_RESPONSE_BYTES,
@@ -513,11 +514,16 @@ class OciSbomBackend:
             self._owns_client = False
         else:
             verify_arg = resolve_tls_verify(verify_tls=verify_tls, ca_bundle=ca_bundle)
-            self._client = httpx.Client(
+            self._client = create_pinned_httpx_client(
                 timeout=self._timeout_seconds,
                 verify=verify_arg,
-                follow_redirects=False,
-                trust_env=False,
+                dns_resolver=self._dns_resolver or default_dns_resolver,
+                allow_private_targets=self._allow_private_redirects,
+                private_allowed_hosts=frozenset(
+                    ref.registry.rsplit(":", 1)[0].lower() for ref in self._image_refs
+                ),
+                block_link_local=not self._allow_private_redirects,
+                on_blocked=lambda msg: BackendQueryError(f"[{self.name}] {msg}"),
             )
             self._owns_client = True
 

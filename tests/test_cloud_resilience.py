@@ -38,6 +38,7 @@ from zerobom_azure._auth import AzureTokenProvider
 from zerobom_gcp import GcpArtifactAnalysisBackend, GcsSbomBackend
 from zerobom_gcp._auth import GcpTokenProvider
 
+pytestmark = pytest.mark.repo_only
 PUBLISHED_AT = datetime(2026, 11, 20, 12, 0, 0, tzinfo=UTC)
 
 

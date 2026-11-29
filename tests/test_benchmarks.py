@@ -28,6 +28,8 @@ from zerobom.models import (
 )
 from zerobom.verify import parse_ecosystem_version, resolve_purl
 
+pytestmark = pytest.mark.repo_only
+
 
 class _AccurateLiveMockExtractor:
     """Deterministic test double returning expected claims for a controlled live subset."""

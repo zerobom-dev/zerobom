@@ -28,6 +28,7 @@ from zerobom.ingest.rss import (
     parse_html_index_entries,
     parse_sitemap_entries,
     poll_feed_items,
+    poll_feed_items_isolated,
     poll_feeds,
 )
 from zerobom.ingest.state import IngestStateStore
@@ -55,6 +56,7 @@ __all__ = [
     "parse_html_index_entries",
     "parse_sitemap_entries",
     "poll_feed_items",
+    "poll_feed_items_isolated",
     "poll_feeds",
     "prefilter_article",
     "validate_fetch_url",

@@ -1,0 +1,7 @@
+# Code ownership and security-sensitive boundary review rules for zerobom.
+* @zerobom-dev/maintainers
+/src/zerobom/verify/ @zerobom-dev/maintainers
+/src/zerobom/_net.py @zerobom-dev/maintainers
+/.github/workflows/ @zerobom-dev/maintainers
+/action.yml @zerobom-dev/maintainers
+/SECURITY.md @zerobom-dev/maintainers

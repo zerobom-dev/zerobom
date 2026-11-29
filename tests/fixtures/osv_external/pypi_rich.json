@@ -1,0 +1,46 @@
+{
+  "schema_version": "1.6.7",
+  "id": "PYSEC-2026-90001",
+  "modified": "2026-03-10T12:00:00Z",
+  "published": "2026-03-01T10:00:00Z",
+  "related": ["CVE-2026-90001"],
+  "summary": "Redirect credential leak in example PyPI package",
+  "details": "Versions prior to 2.31.0 expose proxy credentials on cross-origin redirects.",
+  "severity": [
+    {
+      "type": "CVSS_V3",
+      "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N"
+    }
+  ],
+  "affected": [
+    {
+      "package": {
+        "ecosystem": "PyPI",
+        "name": "requests"
+      },
+      "severity": [
+        {
+          "type": "CVSS_V3",
+          "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N"
+        }
+      ],
+      "ranges": [
+        {
+          "type": "ECOSYSTEM",
+          "events": [
+            {"introduced": "0"},
+            {"fixed": "2.31.0"}
+          ],
+          "database_specific": {"source": "https://osv.dev/"}
+        }
+      ],
+      "ecosystem_specific": {"urgency": "high"}
+    }
+  ],
+  "references": [
+    {"type": "ADVISORY", "url": "https://pypi.org/project/requests/"}
+  ],
+  "credits": [
+    {"name": "Security Researcher", "contact": ["mailto:research@example.org"], "type": "FINDER"}
+  ]
+}

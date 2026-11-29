@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+message: "If you use zerobom in security research or benchmarks, please cite it using this metadata."
+title: "zerobom: Deterministic pre-CVE advisory verification against software inventories"
+type: software
+version: "0.1.2"
+license: Apache-2.0
+repository-code: "https://github.com/zerobom-dev/zerobom"
+url: "https://zerobom.dev/"
+authors:
+  - name: "zerobom Maintainers"
+abstract: >-
+  zerobom hunts CVE-less and pre-CVE vulnerabilities disclosed in security research
+  blogs before NVD or OSV assigns an identifier, pairing narrow LLM extraction with
+  deterministic quote grounding, registry checks, canonical PURL resolution, and
+  ecosystem-native version math via univers.
+keywords:
+  - security
+  - sbom
+  - osv
+  - cyclonedx
+  - spdx
+  - vulnerability-management
+  - pre-cve

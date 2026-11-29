@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from zerobom._net import create_pinned_httpx_client
 from zerobom.backends import BackendError
 from zerobom.backends._http import (
     REDIRECT_STATUS_CODES,
@@ -400,10 +401,13 @@ class WebhookNotifier:
             self._client = http_client
             self._owns_client = False
         else:
-            self._client = httpx.Client(
+            self._client = create_pinned_httpx_client(
                 timeout=self._timeout_seconds,
-                follow_redirects=False,
-                trust_env=False,
+                dns_resolver=self._dns_resolver,
+                allow_private_targets=self._allow_private_targets,
+                block_link_local=not self._allow_private_targets,
+                allowed_hosts=self._allowed_hosts,
+                on_blocked=AlertDeliveryError,
             )
             self._owns_client = True
 

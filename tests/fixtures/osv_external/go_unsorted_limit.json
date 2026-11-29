@@ -1,0 +1,36 @@
+{
+  "schema_version": "1.6.7",
+  "id": "GO-2026-0042",
+  "modified": "2026-05-01T00:00:00Z",
+  "published": "2026-05-01T00:00:00Z",
+  "summary": "Unsorted multi-branch events and limit cap",
+  "affected": [
+    {
+      "package": {
+        "ecosystem": "Go",
+        "name": "golang.org/x/net",
+        "purl": "pkg:golang/golang.org/x/net"
+      },
+      "ranges": [
+        {
+          "type": "GIT",
+          "repo": "https://go.googlesource.com/net",
+          "events": [
+            {"introduced": "0"},
+            {"fixed": "deadbeef00000000000000000000000000000001"}
+          ]
+        },
+        {
+          "type": "SEMVER",
+          "events": [
+            {"introduced": "1.0.0"},
+            {"introduced": "2.0.0"},
+            {"fixed": "1.5.0"},
+            {"fixed": "2.5.0"},
+            {"limit": "2.4.0"}
+          ]
+        }
+      ]
+    }
+  ]
+}

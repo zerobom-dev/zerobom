@@ -17,6 +17,9 @@ from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from zerobom._enums import SourceTier as SourceTier
+from zerobom._enums import TriageStatus as TriageStatus
+
 # Restrict accepted URI schemes to prevent dangerous schemes (e.g., javascript:, data:).
 ALLOWED_URI_SCHEMES: frozenset[str] = frozenset({"http", "https", "offline", "file"})
 ALLOWED_HTTP_SCHEMES: frozenset[str] = frozenset({"http", "https"})
@@ -122,14 +125,6 @@ class StrictModel(BaseModel):
     """Base model enforcing strict validation, immutability, and no extra fields."""
 
     model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
-
-
-class SourceTier(StrEnum):
-    """Credibility tier assigned to a security advisory source."""
-
-    TIER_1 = "tier_1"
-    TIER_2 = "tier_2"
-    UNKNOWN = "unknown"
 
 
 class ArticleType(StrEnum):
@@ -870,6 +865,18 @@ class OsvPackage(StrictModel):
         return _require_safe_text(value, str(info.field_name))
 
 
+class OsvSeverity(StrictModel):
+    """OSV schema severity vector entry (e.g., ``CVSS_V3`` / ``CVSS_V4``)."""
+
+    type: str
+    score: str
+
+    @field_validator("type", "score")
+    @classmethod
+    def _validate_fields(cls, value: str, info: Any) -> str:
+        return _require_safe_text(value, str(info.field_name))
+
+
 class OsvRangeEvent(StrictModel):
     """OSV schema range event object containing exactly one boundary key."""
 
@@ -900,11 +907,11 @@ class OsvRange(StrictModel):
 
     @model_validator(mode="after")
     def _validate_events(self) -> OsvRange:
-        """Ensure the event stream is non-empty and starts with an ``introduced`` event."""
+        """Ensure the event stream is non-empty and contains at least one ``introduced`` event."""
         if not self.events:
             raise ValueError("OsvRange.events must not be empty")
-        if self.events[0].introduced is None:
-            raise ValueError("First event in OsvRange.events must define 'introduced'")
+        if not any(event.introduced is not None for event in self.events):
+            raise ValueError("OsvRange.events must define at least one 'introduced' event")
         return self
 
 
@@ -961,9 +968,13 @@ class OsvAdvisory(StrictModel):
     id: str
     modified: datetime
     published: datetime
+    withdrawn: datetime | None = None
     summary: str
     details: str = ""
     aliases: tuple[str, ...] = ()
+    related: tuple[str, ...] = ()
+    upstream: tuple[str, ...] = ()
+    severity: tuple[OsvSeverity, ...] = ()
     affected: tuple[OsvAffected, ...]
     references: tuple[OsvReference, ...] = ()
     database_specific: dict[str, Any] = Field(default_factory=dict)
@@ -995,13 +1006,19 @@ class OsvAdvisory(StrictModel):
         data: dict[str, Any] = self.model_dump(mode="json", exclude_none=True)
         data["modified"] = _format_rfc3339_utc(self.modified)
         data["published"] = _format_rfc3339_utc(self.published)
+        if self.withdrawn is not None:
+            data["withdrawn"] = _format_rfc3339_utc(self.withdrawn)
 
-        if not self.aliases:
-            data.pop("aliases", None)
-        if not self.references:
-            data.pop("references", None)
-        if not self.database_specific:
-            data.pop("database_specific", None)
+        for opt_key in (
+            "aliases",
+            "related",
+            "upstream",
+            "severity",
+            "references",
+            "database_specific",
+        ):
+            if not data.get(opt_key):
+                data.pop(opt_key, None)
 
         cleaned_affected: list[dict[str, Any]] = []
         for item in data.get("affected", []):
@@ -1013,6 +1030,155 @@ class OsvAdvisory(StrictModel):
         data["affected"] = cleaned_affected
 
         return data
+
+
+class LenientOsvModel(BaseModel):
+    """Base contract for reading external OSV v1.x JSON documents safely (``extra='ignore'``)."""
+
+    model_config = ConfigDict(strict=True, extra="ignore", frozen=True)
+
+
+class OsvCredit(LenientOsvModel):
+    """Optional credit attribution entry defined by OSV v1.x."""
+
+    name: str
+    contact: tuple[str, ...] = ()
+    type: str | None = None
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, value: str) -> str:
+        return _require_safe_text(value, "name")
+
+
+class OsvPackageInput(LenientOsvModel):
+    """External OSV ``affected[].package`` entry allowing optional ``purl``."""
+
+    ecosystem: str
+    name: str
+    purl: str | None = None
+
+    @field_validator("ecosystem", "name")
+    @classmethod
+    def _validate_non_empty(cls, value: str, info: Any) -> str:
+        return _require_safe_text(value, str(info.field_name))
+
+    @field_validator("purl")
+    @classmethod
+    def _validate_purl(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _require_safe_text(value, "purl")
+
+
+class OsvRangeEventInput(LenientOsvModel):
+    """External OSV range event allowing arbitrary extra event metadata cleanly."""
+
+    introduced: str | None = None
+    fixed: str | None = None
+    last_affected: str | None = None
+    limit: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_single_key(self) -> OsvRangeEventInput:
+        fields = (self.introduced, self.fixed, self.last_affected, self.limit)
+        present = [val for val in fields if val is not None]
+        if len(present) != 1:
+            raise ValueError(
+                "OsvRangeEventInput must set exactly one of introduced, fixed, "
+                "last_affected, or limit"
+            )
+        if not present[0].strip():
+            raise ValueError("OsvRangeEventInput value must not be empty or whitespace-only")
+        return self
+
+
+class OsvRangeInput(LenientOsvModel):
+    """External OSV ``affected[].ranges[]`` entry supporting ``GIT`` ``repo`` & extra metadata."""
+
+    type: Literal["ECOSYSTEM", "SEMVER", "GIT"]
+    repo: str | None = None
+    events: tuple[OsvRangeEventInput, ...]
+    database_specific: dict[str, Any] | None = None
+
+    @field_validator("repo")
+    @classmethod
+    def _validate_repo(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _require_safe_text(value, "repo")
+
+    @model_validator(mode="after")
+    def _validate_events(self) -> OsvRangeInput:
+        if not self.events:
+            raise ValueError("OsvRangeInput.events must not be empty")
+        if not any(event.introduced is not None for event in self.events):
+            raise ValueError("OsvRangeInput.events must define at least one 'introduced' event")
+        return self
+
+
+class OsvAffectedInput(LenientOsvModel):
+    """External OSV ``affected[]`` entry accepting ``ecosystem_specific`` & ``severity``."""
+
+    package: OsvPackageInput | None = None
+    severity: tuple[OsvSeverity, ...] = ()
+    ranges: tuple[OsvRangeInput, ...] = ()
+    versions: tuple[str, ...] = ()
+    ecosystem_specific: dict[str, Any] | None = None
+    database_specific: dict[str, Any] | None = None
+
+
+class OsvReferenceInput(LenientOsvModel):
+    """External OSV ``references[]`` entry with scheme-checked URI."""
+
+    type: str = "WEB"
+    url: str
+
+    @field_validator("type")
+    @classmethod
+    def _validate_type(cls, value: str) -> str:
+        return _require_safe_text(value, "type")
+
+    @field_validator("url")
+    @classmethod
+    def _validate_url(cls, value: str) -> str:
+        return _require_uri(value, "url")
+
+
+class OsvAdvisoryInput(LenientOsvModel):
+    """Spec-compliant external OSV v1.x consumer contract for ``zerobom scan --osv``.
+
+    Accepts optional and extension fields defined by the OSV schema (``severity``,
+    ``withdrawn``, ``related``, ``upstream``, ``credits``, ``ecosystem_specific``,
+    ``GIT`` ``repo``, and omitted ``published`` or ``summary``) while keeping full
+    control-character and URI-scheme sanitization enforced.
+    """
+
+    schema_version: str = "1.6.7"
+    id: str
+    modified: datetime
+    published: datetime | None = None
+    withdrawn: datetime | None = None
+    aliases: tuple[str, ...] = ()
+    related: tuple[str, ...] = ()
+    upstream: tuple[str, ...] = ()
+    summary: str = ""
+    details: str = ""
+    severity: tuple[OsvSeverity, ...] = ()
+    affected: tuple[OsvAffectedInput, ...] = ()
+    references: tuple[OsvReferenceInput, ...] = ()
+    credits: tuple[OsvCredit, ...] = ()
+    database_specific: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("id")
+    @classmethod
+    def _validate_id(cls, value: str) -> str:
+        if _has_control_chars(value):
+            raise ValueError("OsvAdvisoryInput.id must not contain control characters")
+        stripped = _require_non_empty_str(value, "id")
+        if any(ch.isspace() for ch in stripped):
+            raise ValueError("OsvAdvisoryInput.id must not contain whitespace")
+        return stripped
 
 
 class PipelineOutcome(StrictModel):
@@ -1045,3 +1211,94 @@ class PipelineOutcome(StrictModel):
     def has_vulnerable_hits(self) -> bool:
         """Return True if at least one vulnerable inventory component matched."""
         return any(match.is_vulnerable for match in self.matches)
+
+
+class FeedPollStatus(StrEnum):
+    """Per-feed outcome status recorded during an isolated ``watch`` poll."""
+
+    OK = "ok"
+    NOT_MODIFIED = "not_modified"
+    ERROR = "error"
+
+
+class FeedPollResult(StrictModel):
+    """Polling telemetry and optional error details for one source feed.
+
+    Attributes:
+        feed_name: Human-readable feed name.
+        feed_url: Configured HTTP/HTTPS feed URL.
+        status: Poll outcome status (``ok``, ``not_modified``, or ``error``).
+        entries_discovered: Number of candidate feed/sitemap/index links discovered.
+        articles_polled: Number of new or edited articles queued for processing.
+        error: Diagnostic error summary when ``status`` is ``error``.
+    """
+
+    feed_name: str
+    feed_url: str
+    status: FeedPollStatus
+    entries_discovered: int = Field(default=0, ge=0)
+    articles_polled: int = Field(default=0, ge=0)
+    error: str | None = None
+
+
+class WatchItemError(StrictModel):
+    """Non-fatal isolated failure captured during ``zerobom watch`` execution.
+
+    Attributes:
+        stage: Pipeline stage where the failure occurred.
+        source_name: Source feed or sink identifier associated with the failure.
+        target: Failing feed URL, article URL, or delivery sink identifier.
+        error: Sanitized diagnostic error message.
+    """
+
+    stage: Literal["feed", "article_fetch", "extract", "backend", "alert"]
+    source_name: str
+    target: str
+    error: str
+
+
+class DeliveryOutboxRecord(StrictModel):
+    """Persistent at-least-once outbound alert delivery record stored in SQLite.
+
+    Attributes:
+        advisory_id: Compiled OSV advisory identifier (e.g., ``PRECVE-2026-...``).
+        content_sha256: Normalized article body digest associated with the outcome.
+        sink_key: Deterministic identifier of the target sink (webhook, Slack, GitHub, triage).
+        outcome_json: Serialized :class:`PipelineOutcome` JSON payload for retry delivery.
+        status: Current delivery state (``pending``, ``delivered``, or ``failed``).
+        attempts: Total delivery attempts recorded so far.
+        last_error: Sanitized summary of the most recent delivery failure, if any.
+        created_at: UTC timestamp when the outbox entry was enqueued.
+        delivered_at: UTC timestamp when the sink acknowledged delivery, if delivered.
+    """
+
+    advisory_id: str
+    content_sha256: str
+    sink_key: str
+    outcome_json: str
+    status: Literal["pending", "delivered", "failed"]
+    attempts: int = Field(ge=0)
+    last_error: str | None = None
+    created_at: datetime
+    delivered_at: datetime | None = None
+
+
+class WatchReport(StrictModel):
+    """Fault-isolated summary returned by :func:`zerobom.pipeline.watch_feeds_report`.
+
+    Attributes:
+        per_feed: Per-feed discovery and poll status records.
+        outcomes: Successfully evaluated :class:`PipelineOutcome` objects.
+        errors: Isolated non-fatal errors encountered across feeds, articles, or sinks.
+    """
+
+    per_feed: tuple[FeedPollResult, ...] = ()
+    outcomes: tuple[PipelineOutcome, ...] = ()
+    errors: tuple[WatchItemError, ...] = ()
+
+    @property
+    def has_errors(self) -> bool:
+        """Return True if any feed, article, or sink recorded an isolated error."""
+        return bool(self.errors) or any(
+            item.status == FeedPollStatus.ERROR for item in self.per_feed
+        )

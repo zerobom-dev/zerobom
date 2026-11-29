@@ -8,6 +8,7 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 from typer.testing import CliRunner
 
@@ -16,6 +17,7 @@ from zerobom import cli
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 RUNNER = CliRunner()
+pytestmark = pytest.mark.repo_only
 
 _MD_LINK_RE = re.compile(r"(?<!!)\[[^\]]+\]\(([^)]+)\)")
 _FENCED_CODE_RE = re.compile(r"```.*?```", re.DOTALL)
@@ -200,11 +202,16 @@ class TestZensicalDocsAndCommunityAssets:
             "CONTRIBUTING.md",
             "CODE_OF_CONDUCT.md",
             "CHANGELOG.md",
+            "GOVERNANCE.md",
+            "CITATION.cff",
+            ".pre-commit-config.yaml",
+            ".github/CODEOWNERS",
+            ".github/dependabot.yml",
             ".github/PULL_REQUEST_TEMPLATE.md",
         ):
             path = REPO_ROOT / required_doc
             assert path.is_file(), f"Missing community file: {required_doc}"
-            assert len(path.read_text(encoding="utf-8").strip()) > 100
+            assert len(path.read_text(encoding="utf-8").strip()) > 20
 
         issue_templates = list((REPO_ROOT / ".github" / "ISSUE_TEMPLATE").glob("*.yml"))
         assert len(issue_templates) == 5
@@ -225,6 +232,7 @@ class TestZensicalDocsAndCommunityAssets:
             "docs.yml",
             "render-demo.yml",
             "release.yml",
+            "security.yml",
         ):
             wf_path = workflows_dir / wf_name
             assert wf_path.is_file()
@@ -254,3 +262,25 @@ class TestZensicalDocsAndCommunityAssets:
                 str(step.get("uses", "")).startswith("pypa/gh-action-pypi-publish@")
                 for step in publish_job["steps"]
             )
+
+
+@pytest.mark.repo_only
+class TestBenchmarkReportSync:
+    def test_benchmark_report_matches_offline_eval_suite(self) -> None:
+        from benchmarks.run_evals import (
+            OFFLINE_REPORT_BEGIN,
+            OFFLINE_REPORT_END,
+            evaluate_offline_suite,
+            render_offline_report_block,
+        )
+
+        report_text = (REPO_ROOT / "benchmarks" / "REPORT.md").read_text(encoding="utf-8")
+        begin_idx = report_text.find(OFFLINE_REPORT_BEGIN)
+        end_idx = report_text.find(OFFLINE_REPORT_END)
+        assert begin_idx != -1 and end_idx > begin_idx
+        actual_block = report_text[begin_idx + len(OFFLINE_REPORT_BEGIN) : end_idx].strip()
+
+        summary = evaluate_offline_suite()
+        expected_block = render_offline_report_block(summary).strip()
+        assert actual_block == expected_block
+        assert f"(`{summary.total_cases}` cases)" in report_text

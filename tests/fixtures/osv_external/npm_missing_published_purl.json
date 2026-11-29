@@ -1,0 +1,23 @@
+{
+  "id": "GHSA-2222-3333-4444",
+  "modified": "2026-04-01T08:00:00Z",
+  "aliases": ["CVE-2026-22222"],
+  "affected": [
+    {
+      "package": {
+        "ecosystem": "npm",
+        "name": "@babel/traverse"
+      },
+      "ranges": [
+        {
+          "type": "SEMVER",
+          "events": [
+            {"introduced": "7.0.0"},
+            {"fixed": "7.23.2"}
+          ]
+        }
+      ]
+    }
+  ],
+  "database_specific": {"severity": "HIGH"}
+}

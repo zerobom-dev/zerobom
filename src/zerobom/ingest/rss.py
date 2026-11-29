@@ -22,10 +22,13 @@ from zerobom.ingest.state import IngestStateStore
 from zerobom.models import (
     FeedEntry,
     FeedKind,
+    FeedPollResult,
+    FeedPollStatus,
     RawArticle,
     SourceFeedConfig,
     SourcesConfig,
     SourceTier,
+    WatchItemError,
     _url_origin,
 )
 from zerobom.verify.osv_compiler import canonicalize_url
@@ -62,6 +65,7 @@ class PolledArticle:
     content_sha256: str
     etag: str | None = None
     last_modified: str | None = None
+    source_entry_url: str | None = None
 
 
 def _is_same_origin(url_a: str, url_b: str) -> bool:
@@ -793,6 +797,164 @@ def poll_feed_items(
             )
 
     return tuple(polled)
+
+
+def poll_feed_items_isolated(
+    feeds: Sequence[SourceFeedConfig],
+    *,
+    fetcher: SafeHttpFetcher,
+    state_store: IngestStateStore | None = None,
+    max_entries_per_feed: int = MAX_FEED_ENTRIES,
+    mark_seen: bool = False,
+) -> tuple[tuple[PolledArticle, ...], tuple[FeedPollResult, ...], tuple[WatchItemError, ...]]:
+    """Poll enabled feeds with per-feed and per-entry error isolation.
+
+    Unlike :func:`poll_feed_items`, a network error, HTTP 4xx/5xx status, or XML policy violation on
+    one feed or article records a structured error and continues polling remaining feeds and items.
+    Tracks both discovered ``entry.url`` and resolved redirect target ``article.url`` in
+    ``state_store`` when refreshing validators or marking entries seen.
+
+    Args:
+        feeds: Sequence of allowlisted :class:`SourceFeedConfig` entries.
+        fetcher: SSRF-hardened :class:`SafeHttpFetcher` instance.
+        state_store: Optional :class:`IngestStateStore` for ``304`` and edit-hash deduplication.
+        max_entries_per_feed: Maximum entries inspected per feed poll.
+        mark_seen: When ``True``, immediately mark newly discovered/edited articles seen.
+
+    Returns:
+        Tuple of ``(polled_articles, per_feed_results, isolated_errors)``.
+    """
+    polled: list[PolledArticle] = []
+    feed_results: list[FeedPollResult] = []
+    errors: list[WatchItemError] = []
+
+    for feed in feeds:
+        if not feed.enabled:
+            continue
+
+        try:
+            feed_resp = fetcher.fetch_bytes(feed.url)
+            if feed_resp.not_modified:
+                feed_results.append(
+                    FeedPollResult(
+                        feed_name=feed.name,
+                        feed_url=feed.url,
+                        status=FeedPollStatus.NOT_MODIFIED,
+                    )
+                )
+                continue
+
+            entries = discover_feed_entries(
+                feed_resp.body,
+                feed,
+                base_url=feed_resp.final_url,
+                content_type=feed_resp.content_type,
+                max_entries=max_entries_per_feed,
+            )
+        except (FetchError, ValueError) as exc:
+            err_msg = str(exc)
+            feed_results.append(
+                FeedPollResult(
+                    feed_name=feed.name,
+                    feed_url=feed.url,
+                    status=FeedPollStatus.ERROR,
+                    error=err_msg,
+                )
+            )
+            errors.append(
+                WatchItemError(
+                    stage="feed",
+                    source_name=feed.name,
+                    target=feed.url,
+                    error=err_msg,
+                )
+            )
+            continue
+
+        feed_polled_count = 0
+        for entry in entries:
+            try:
+                cond_headers = (
+                    state_store.conditional_headers(entry.url) if state_store is not None else None
+                )
+                article, resp = fetcher.fetch_article(
+                    entry.url,
+                    source_name=feed.name,
+                    source_tier=feed.tier,
+                    published_at=entry.published_at,
+                    published_at_inferred=entry.published_at_inferred,
+                    conditional_headers=cond_headers,
+                )
+            except (FetchError, ValueError) as exc:
+                errors.append(
+                    WatchItemError(
+                        stage="article_fetch",
+                        source_name=feed.name,
+                        target=entry.url,
+                        error=str(exc),
+                    )
+                )
+                continue
+
+            if article is None:
+                continue
+
+            content_sha = compute_content_sha256(article.body)
+            redirected = canonicalize_url(entry.url) != canonicalize_url(article.url)
+            if state_store is not None:
+                changed = state_store.has_changed(article.url, content_sha)
+                if not changed:
+                    state_store.mark_seen(
+                        article.url,
+                        content_sha,
+                        etag=resp.etag,
+                        last_modified=resp.last_modified,
+                    )
+                    if redirected:
+                        state_store.mark_seen(
+                            entry.url,
+                            content_sha,
+                            etag=resp.etag,
+                            last_modified=resp.last_modified,
+                        )
+                    continue
+                if mark_seen:
+                    state_store.mark_seen(
+                        article.url,
+                        content_sha,
+                        etag=resp.etag,
+                        last_modified=resp.last_modified,
+                    )
+                    if redirected:
+                        state_store.mark_seen(
+                            entry.url,
+                            content_sha,
+                            etag=resp.etag,
+                            last_modified=resp.last_modified,
+                        )
+
+            feed_polled_count += 1
+            polled.append(
+                PolledArticle(
+                    article=article,
+                    content_sha256=content_sha,
+                    etag=resp.etag,
+                    last_modified=resp.last_modified,
+                    source_entry_url=entry.url,
+                )
+            )
+
+        feed_results.append(
+            FeedPollResult(
+                feed_name=feed.name,
+                feed_url=feed.url,
+                status=FeedPollStatus.OK,
+                entries_discovered=len(entries),
+                articles_polled=feed_polled_count,
+            )
+        )
+
+    return tuple(polled), tuple(feed_results), tuple(errors)
 
 
 def poll_feeds(

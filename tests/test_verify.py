@@ -2233,3 +2233,85 @@ class TestV011VerificationHardening:
         assert osv_doc.affected[0].package.name == "requests"
         assert "CVE-2026-88888" in osv_doc.aliases
         assert osv_doc.affected[0].database_specific["zerobom"]["routing"] == "auto"
+
+    def test_osv_sorted_range_evaluation_limit_cap_git_skip_and_schema(
+        self,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        import json
+
+        import jsonschema
+
+        from zerobom.verify.osv_compiler import is_version_in_osv_range
+
+        # 1) Unsorted multi-branch events: [intro 1.0, intro 2.0, fixed 1.5, fixed 2.5]
+        # Spec requires sorting first -> [1.0, 1.5) U [2.0, 2.5), so 1.7 MUST NOT match!
+        unsorted_range = OsvRange(
+            type="ECOSYSTEM",
+            events=(
+                OsvRangeEvent(introduced="1.0.0"),
+                OsvRangeEvent(introduced="2.0.0"),
+                OsvRangeEvent(fixed="1.5.0"),
+                OsvRangeEvent(fixed="2.5.0"),
+            ),
+        )
+        assert is_version_in_osv_range("PyPI", "1.2.0", unsorted_range) is True
+        assert is_version_in_osv_range("PyPI", "1.7.0", unsorted_range) is False
+        assert is_version_in_osv_range("PyPI", "2.2.0", unsorted_range) is True
+        assert is_version_in_osv_range("PyPI", "2.5.0", unsorted_range) is False
+
+        # 2) Global range-wide `limit` cap blocks >= limit even across branches.
+        capped_range = OsvRange(
+            type="SEMVER",
+            events=(
+                OsvRangeEvent(introduced="1.0.0"),
+                OsvRangeEvent(fixed="1.5.0"),
+                OsvRangeEvent(introduced="2.0.0"),
+                OsvRangeEvent(fixed="2.5.0"),
+                OsvRangeEvent(limit="2.2.0"),
+            ),
+        )
+        assert is_version_in_osv_range("Go", "2.1.0", capped_range) is True
+        assert is_version_in_osv_range("Go", "2.2.0", capped_range) is False
+
+        # 3) GIT range logs warning and returns False cleanly without crashing.
+        git_range = OsvRange(
+            type="GIT",
+            events=(OsvRangeEvent(introduced="0"), OsvRangeEvent(fixed="abc1234")),
+        )
+        with caplog.at_level("WARNING"):
+            assert is_version_in_osv_range("Go", "1.0.0", git_range) is False
+        assert "GIT" in caplog.text
+
+        # 4) Compiled advisory and external fixtures conform to vendored OSV v1.6.7 JSON Schema.
+        schema_path = Path(__file__).resolve().parent / "fixtures" / "osv_schema_1.6.7.json"
+        schema = json.loads(schema_path.read_text(encoding="utf-8"))
+        validator = jsonschema.Draft202012Validator(schema)
+
+        ext_dir = Path(__file__).resolve().parent / "fixtures" / "osv_external"
+        for json_file in sorted(ext_dir.glob("*.json")):
+            payload = json.loads(json_file.read_text(encoding="utf-8"))
+            validator.validate(payload)
+
+        # Compiled advisory validates against OSV schema once documented non-official prefix
+        # `PRECVE-` is mapped to an official OSV schema prefix (`OSV-`).
+        body = "Python requests versions prior to 2.31.0 allow SSRF."
+        adv = ExtractedAdvisory(
+            article_url="https://security.example.org/schema-check",
+            title="Requests SSRF",
+            summary="Requests SSRF",
+            claims=(
+                ExtractedPackageClaim(
+                    raw_package_name="requests",
+                    ecosystem="pypi",
+                    version_constraints=(VersionConstraint(introduced="0", fixed="2.31.0"),),
+                    evidence_quote="Python requests versions prior to 2.31.0 allow SSRF.",
+                ),
+            ),
+        )
+        report = verify_advisory(_make_article(body), adv, registry_checker=_ExistsChecker())
+        compiled = compile_osv_advisory(adv, report)
+        assert compiled is not None
+        osv_dict = compiled.to_osv_dict()
+        osv_dict["id"] = osv_dict["id"].replace("PRECVE-", "OSV-")
+        validator.validate(osv_dict)

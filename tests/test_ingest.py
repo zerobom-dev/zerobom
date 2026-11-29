@@ -26,6 +26,7 @@ from zerobom.ingest import (
     parse_html_index_entries,
     parse_sitemap_entries,
     poll_feed_items,
+    poll_feed_items_isolated,
     poll_feeds,
     prefilter_article,
     validate_fetch_url,
@@ -1013,3 +1014,176 @@ class TestV011IngestMetadataAndFiltering:
             published_at=PUBLISHED_AT,
         )
         assert prefilter_article(real_fix).passed is True
+
+    def test_poll_feed_items_isolated_handles_feed_403_and_tracks_redirect_urls(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        rss_ok = b"""<?xml version="1.0"?>
+        <rss version="2.0"><channel><title>Healthy Feed</title>
+          <item><title>Requests SSRF</title><link>https://ok.example.org/short-link</link></item>
+        </channel></rss>"""
+        body = (
+            b"<html><head><title>Requests Advisory</title></head><body>"
+            b"<p>Python requests versions prior to 2.31.0 allow SSRF.</p>"
+            b"</body></html>"
+        )
+        phase = [1]
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if url == "https://bad.example.org/rss.xml":
+                return httpx.Response(403, content=b"Forbidden")
+            if url == "https://ok.example.org/rss.xml":
+                return httpx.Response(
+                    200, headers={"Content-Type": "application/xml"}, content=rss_ok
+                )
+            if url == "https://ok.example.org/short-link":
+                return httpx.Response(
+                    301, headers={"Location": "https://ok.example.org/advisories/requests"}
+                )
+            if url == "https://ok.example.org/advisories/requests":
+                if phase[0] == 2:
+                    return httpx.Response(304, headers={"ETag": '"v1"'})
+                return httpx.Response(
+                    200, headers={"Content-Type": "text/html", "ETag": '"v1"'}, content=body
+                )
+            return httpx.Response(404)
+
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        fetcher = SafeHttpFetcher(client=client, dns_resolver=_public_dns)
+        store = IngestStateStore(tmp_path / "isolated_state.sqlite")
+        feeds = (
+            SourceFeedConfig(name="Blocked", url="https://bad.example.org/rss.xml"),
+            SourceFeedConfig(name="Healthy", url="https://ok.example.org/rss.xml"),
+        )
+
+        polled, per_feed, errors = poll_feed_items_isolated(
+            feeds, fetcher=fetcher, state_store=store, mark_seen=True
+        )
+        assert len(polled) == 1
+        assert polled[0].source_entry_url == "https://ok.example.org/short-link"
+        assert polled[0].article.url == "https://ok.example.org/advisories/requests"
+        assert len(per_feed) == 2
+        assert per_feed[0].status.value == "error"
+        assert per_feed[1].status.value == "ok"
+        assert len(errors) == 1 and errors[0].stage == "feed"
+        # Redirect dual-tracking persists both pre-redirect entry URL and canonical article URL.
+        assert store.get("https://ok.example.org/short-link") is not None
+        assert store.get("https://ok.example.org/advisories/requests") is not None
+
+        phase[0] = 2
+        polled2, _, _ = poll_feed_items_isolated(
+            (feeds[1],), fetcher=fetcher, state_store=store, mark_seen=True
+        )
+        assert polled2 == ()
+        client.close()
+
+    def test_sqlite_schema_version_migrations_from_v0(self, tmp_path: Path) -> None:
+        import sqlite3
+
+        from zerobom.triage import TriageQueueStore
+        from zerobom.verify import SqliteRegistryCache
+
+        ingest_db = tmp_path / "legacy_ingest.sqlite"
+        conn = sqlite3.connect(ingest_db)
+        with conn:
+            conn.execute(
+                """
+                CREATE TABLE article_state (
+                    canonical_url TEXT PRIMARY KEY,
+                    content_sha256 TEXT NOT NULL,
+                    etag TEXT,
+                    last_modified TEXT,
+                    last_seen_at TEXT NOT NULL,
+                    advisory_id TEXT,
+                    routing TEXT
+                )
+                """
+            )
+            conn.execute(
+                "INSERT INTO article_state VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "https://blog.example.org/old",
+                    "a" * 64,
+                    '"e1"',
+                    None,
+                    PUBLISHED_AT.isoformat(),
+                    "PRECVE-2026-LEGACY01",
+                    "auto",
+                ),
+            )
+            conn.execute("PRAGMA user_version = 0")
+        conn.close()
+
+        state_store = IngestStateStore(ingest_db)
+        assert state_store.schema_version() == 2
+        assert state_store.get("https://blog.example.org/old") is not None
+
+        triage_store = TriageQueueStore(tmp_path / "triage.sqlite")
+        assert triage_store.schema_version() == 1
+
+        reg_cache = SqliteRegistryCache(tmp_path / "reg.sqlite")
+        assert reg_cache.schema_version() == 1
+
+    def test_pinned_ip_transport_pins_tcp_connect_and_blocks_dns_rebinding(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import httpcore
+
+        from zerobom._net import PinnedIpTransport
+
+        connected_targets: list[tuple[str, int]] = []
+
+        class _FakeStream(httpcore.NetworkStream):
+            def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+                del max_bytes, timeout
+                return (
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: text/plain\r\n"
+                    b"Content-Length: 2\r\n"
+                    b"Connection: close\r\n\r\nok"
+                )
+
+            def write(self, buffer: bytes, timeout: float | None = None) -> None:
+                del buffer, timeout
+
+            def close(self) -> None:
+                return None
+
+        def _fake_connect_tcp(
+            self: httpcore.SyncBackend,
+            host: str,
+            port: int,
+            timeout: float | None = None,
+            local_address: str | None = None,
+            socket_options: object = None,
+        ) -> httpcore.NetworkStream:
+            del self, timeout, local_address, socket_options
+            connected_targets.append((host, port))
+            return _FakeStream()
+
+        monkeypatch.setattr(httpcore.SyncBackend, "connect_tcp", _fake_connect_tcp)
+
+        transport = PinnedIpTransport(
+            dns_resolver=lambda _h, _p: ("93.184.216.34",),
+            on_blocked=SsrfBlockedError,
+        )
+        with httpx.Client(transport=transport) as client:
+            resp = client.get("http://advisory.example.org/post")
+        assert resp.status_code == 200
+        assert resp.text == "ok"
+        assert connected_targets == [("93.184.216.34", 80)]
+
+        # DNS rebinding swap at connect_tcp time raises SsrfBlockedError before connecting.
+        dns_answers = [("93.184.216.34",), ("169.254.169.254",)]
+        rebinding_fetcher = SafeHttpFetcher(
+            dns_resolver=lambda _h, _p: dns_answers.pop(0) if dns_answers else ("169.254.169.254",),
+        )
+        try:
+            with pytest.raises(SsrfBlockedError, match=r"link-local|non-public"):
+                rebinding_fetcher.fetch_bytes("http://rebind.example.org/rss.xml")
+            assert len(connected_targets) == 1
+        finally:
+            rebinding_fetcher.close()

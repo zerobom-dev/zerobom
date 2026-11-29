@@ -38,6 +38,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Set up uv and Python ${{ matrix.python-version }}
         uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
@@ -46,7 +48,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install project dependencies and workspace plugins
-        run: uv sync --all-extras
+        run: uv sync --locked --all-extras
 
       - name: Run Ruff lint (style, docstrings, security)
         run: uv run ruff check .
@@ -58,10 +60,12 @@ jobs:
         run: |
           uv run mypy src/
           uv run mypy --strict benchmarks/
-          uv run mypy --strict plugins/zerobom-aws/src plugins/zerobom-gcp/src plugins/zerobom-azure/src
+          uv run mypy --strict plugins/zerobom-aws/src plugins/zerobom-gcp/src plugins/zerobom-azure/src scripts/
 
-      - name: Run offline unit and integration tests
-        run: uv run pytest -v
+      - name: Run offline unit and integration tests with branch coverage gates
+        run: |
+          uv run pytest --cov=zerobom --cov-branch --cov-fail-under=82 -v
+          uv run coverage report --include="*/zerobom/verify/*" --fail-under=85
 
       - name: Run deterministic offline evaluation benchmark
         run: uv run python benchmarks/run_evals.py --mode offline
@@ -70,3 +74,70 @@ jobs:
         run: |
           uv run zerobom demo --json-out .cache/demo-ci.json --sarif-out .cache/demo-ci.sarif
           uv run zerobom backends
+
+  verify-lowest-direct:
+    name: Verify Lowest-Direct Dependencies (Python 3.11)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up uv and Python 3.11
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          enable-cache: false
+          python-version: "3.11"
+
+      - name: Sync lowest-direct dependency floor
+        run: uv sync --resolution=lowest-direct
+
+      - name: Run core tests against lowest-direct dependencies
+        run: uv run --no-sync pytest -m "not repo_only and not emulator" -v
+
+  verify-core-only:
+    name: Verify Core Wheel Without Cloud Extras
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - name: Build core wheel and verify core-only isolation
+        run: |
+          rm -rf dist-core
+          mkdir -p dist-core
+          uv build --wheel --out-dir dist-core .
+          CORE_WHL="$(ls dist-core/zerobom-[0-9]*.whl)"
+          ISOLATED_VENV="$(mktemp -d)"
+          uv venv "$ISOLATED_VENV"
+          uv pip install --python "$ISOLATED_VENV/bin/python" "$CORE_WHL" pytest hypothesis jsonschema
+          "$ISOLATED_VENV/bin/python" - <<'PY'
+          import importlib
+          for forbidden_mod in ("boto3", "google.cloud", "azure.identity"):
+              try:
+                  importlib.import_module(forbidden_mod)
+              except ModuleNotFoundError:
+                  continue
+              raise AssertionError(f"Cloud dependency leaked into core wheel: {forbidden_mod}")
+          PY
+          "$ISOLATED_VENV/bin/zerobom" --version
+          "$ISOLATED_VENV/bin/zerobom" demo --json-out "$ISOLATED_VENV/demo.json"
+          BACKENDS="$("$ISOLATED_VENV/bin/zerobom" backends)"
+          echo "$BACKENDS"
+          "$ISOLATED_VENV/bin/python" -c '
+          import sys
+          found = set(sys.argv[1].splitlines())
+          expected = {"local_sbom", "dependency_track", "oci_sbom", "k8s_sbom"}
+          assert found == expected, f"Expected core backends {expected}, got {found}"
+          ' "$BACKENDS"
+          "$ISOLATED_VENV/bin/pytest" -m "not repo_only and not emulator" tests/ -q
+          rm -rf "$ISOLATED_VENV" dist-core

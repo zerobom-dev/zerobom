@@ -16,6 +16,7 @@ requests. Key defenses implemented here include:
 
 from __future__ import annotations
 
+import os
 import re
 import sqlite3
 import time
@@ -27,6 +28,7 @@ from urllib.parse import quote
 import httpx
 from packageurl import PackageURL
 
+from zerobom._net import create_pinned_httpx_client
 from zerobom._version import DEFAULT_USER_AGENT
 from zerobom.models import ExtractedPackageClaim, PurlResolutionResult, RegistryStatus
 
@@ -502,15 +504,30 @@ class SqliteRegistryCache:
         conn = self._connect()
         try:
             with conn:
-                conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS registry_cache (
-                        purl TEXT PRIMARY KEY,
-                        status TEXT NOT NULL,
-                        checked_at REAL NOT NULL
+                version_row = conn.execute("PRAGMA user_version").fetchone()
+                version = int(version_row[0]) if version_row is not None else 0
+                if version < 1:
+                    conn.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS registry_cache (
+                            purl TEXT PRIMARY KEY,
+                            status TEXT NOT NULL,
+                            checked_at REAL NOT NULL
+                        )
+                        """
                     )
-                    """
-                )
+                    conn.execute("PRAGMA user_version = 1")
+        finally:
+            conn.close()
+        if os.name == "posix" and self._db_path.exists():
+            self._db_path.chmod(0o600)
+
+    def schema_version(self) -> int:
+        """Return the current SQLite ``PRAGMA user_version`` integer."""
+        conn = self._connect()
+        try:
+            row = conn.execute("PRAGMA user_version").fetchone()
+            return int(row[0]) if row is not None else 0
         finally:
             conn.close()
 
@@ -597,10 +614,8 @@ class HttpRegistryChecker:
         self._client = (
             client
             if client is not None
-            else httpx.Client(
+            else create_pinned_httpx_client(
                 timeout=timeout,
-                follow_redirects=False,
-                trust_env=False,
                 headers={"User-Agent": DEFAULT_USER_AGENT},
             )
         )

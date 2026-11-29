@@ -107,10 +107,14 @@ inputs:
     description: "Fail the action with exit code 1 when vulnerable inventory hits are detected ('true' or 'false')."
     required: false
     default: "true"
+  fail-on-partial-error:
+    description: "Fail the action with exit code 3 when watch completes with partial feed, article, or alert errors ('true' or 'false')."
+    required: false
+    default: "false"
   zerobom-version:
     description: "Pinned zerobom package version for uvx, or 'local' to run from current checkout."
     required: false
-    default: "0.1.1"
+    default: "0.1.2"
   cache-state:
     description: "Cache SQLite state under .zerobom across workflow runs ('true' or 'false')."
     required: false
@@ -130,7 +134,7 @@ inputs:
 
 outputs:
   exit-code:
-    description: "Exit code returned by zerobom (0=clean, 1=vulnerable hits, 2=error)."
+    description: "Exit code returned by zerobom (0=clean, 1=vulnerable hits, 2=error, 3=partial failure)."
     value: ${{ steps.run-zerobom.outputs.exit-code }}
   vulnerable-hits:
     description: "Number of matched vulnerable inventory components."
@@ -389,6 +393,15 @@ runs:
       shell: bash
       env:
         ZB_EXIT_CODE: ${{ steps.run-zerobom.outputs.exit-code }}
+        ZB_FAIL_ON_PARTIAL: ${{ inputs.fail-on-partial-error }}
       run: |
+        if [ "$ZB_EXIT_CODE" = "3" ]; then
+          echo "::warning::zerobom watch completed with partial feed, article, or alert errors (exit code 3)."
+          if [ "$ZB_FAIL_ON_PARTIAL" = "true" ]; then
+            echo "::error::Failing step because fail-on-partial-error is enabled (exit code 3)."
+            exit 3
+          fi
+          exit 0
+        fi
         echo "::error::zerobom exited with status ${ZB_EXIT_CODE}."
         exit "${ZB_EXIT_CODE}"

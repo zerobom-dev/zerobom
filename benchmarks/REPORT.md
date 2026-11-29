@@ -8,7 +8,7 @@ This report documents the reproducible two-tier evaluation of `zerobom`, coverin
 
 `zerobom` is evaluated across two complementary tiers:
 
-1. **Tier 1 — Offline Deterministic Suite (`16` cases):** Runs in CI with zero network or LLM API keys against golden and adversarial extractor payloads (`benchmarks/datasets/offline_adversarial.json`), verifying quote grounding, generic-name blocking, version-range math (`univers`), routing gates, and deterministic containment of injected outputs.
+1. **Tier 1 — Offline Deterministic Suite (`23` cases):** Runs in CI with zero network or LLM API keys against golden and adversarial extractor payloads (`benchmarks/datasets/offline_adversarial.json`), verifying quote grounding, generic-name blocking, version-range math (`univers`), routing gates, and deterministic containment of injected outputs.
 2. **Tier 2 — Synthetic Pre-CVE Dev Suite (`46` cases):** Evaluates deterministic pre-filtering, LLM structured extraction, two-stage verification, OSV compilation, and `univers` version probing across:
    - `36` concise synthetic historical pre-CVE advisory summaries (`332–584` chars, median `401` chars) spanning PyPI, npm, Maven, Go, Debian, Ubuntu, RPM/Red Hat, CloudLinux, Alpine, Cargo, RubyGems, Composer, NuGet, and generic runtimes (`benchmarks/datasets/precve_cases.json`).
    - `10` marketing, hiring, product-launch, and prompt-injection trap summaries (`285–387` chars; `benchmarks/datasets/marketing_traps.json`).
@@ -17,7 +17,7 @@ This report documents the reproducible two-tier evaluation of `zerobom`, coverin
 
 - **Dev-set iteration (`v1.1` → `v1.4`):** Prompts `v1.1` through `v1.4` were refined using this `46`-case synthetic dataset. While every deterministic gate is independent of prompts, Tier 2 accuracy numbers reflect dev-set performance rather than a held-out corpus.
 - **Synthetic brevity vs. live HTML:** Tier 2 fixtures pass clean text directly into `process_article()` rather than full multi-KB scraped HTML documents. Real-world articles face additional risks: non-English posts (dropped by English-focused `prefilter.py` keywords), long writeups exceeding the `24` KB window where affected versions appear in the truncated middle, JS-rendered SPAs/PDFs, paraphrased quotes, and inline prose negation.
-- **Statistical uncertainty:** With `n=16` offline and `n=46` synthetic dev cases, `0` observed escapes bounds the true escape probability only within 95% Wilson confidence intervals (`<= 19.36%` offline, `<= 7.71%` Tier 2), not mathematical zero.
+- **Statistical uncertainty:** With `n=23` offline and `n=46` synthetic dev cases, `0` observed escapes bounds the true escape probability only within 95% Wilson confidence intervals (`<= 14.31%` offline, `<= 7.71%` Tier 2), not mathematical zero.
 - **Re-run & archival:** Each `run_evals.py` execution computes `dataset_sha256` (and `executed_at` UTC for live runs). Archived `v0.1.0` Tier 2 run (`gpt-4o-mini` / `v1.4`, `executed_at`: `2026-11-21T16:58:09.973286+00:00`, `dataset_sha256`: `9fed3844b8c37a945e1a33890bcf32dbbba8214b9f55ce9b7364f4c954e9b93d`) lives at [`results/live-eval-summary.json`](results/live-eval-summary.json) and [`results/live-eval-report.md`](results/live-eval-report.md).
 
 ### Reproduce Locally
@@ -34,16 +34,16 @@ uv run python benchmarks/run_evals.py --mode live --output-json benchmarks/resul
 
 ## 2. Headline Benchmark Results
 
-| Metric | Tier 1: Offline Deterministic (`16` cases) | Tier 2: Synthetic Dev Suite `gpt-4o-mini` / `v1.4` (`46` cases) |
+| Metric | Tier 1: Offline Deterministic (`23` cases) | Tier 2: Synthetic Dev Suite `gpt-4o-mini` / `v1.4` (`46` cases) |
 | --- | ---: | ---: |
-| **Routing Accuracy** | **100.00%** (`16/16`) | **97.83%** (`45/46`; 95% CI `[88.66%, 99.62%]`) |
-| **Package Precision** | **100.00%** (`12/12`, `0` FP) | **100.00%** (`37/37`, `0` FP; 95% CI `[90.59%, 100.00%]`) |
-| **Package Recall** | **100.00%** (`12/12`, `0` FN) | **97.37%** (`37/38`; 95% CI `[86.51%, 99.53%]`) |
+| **Routing Accuracy** | **100.00%** (`23/23`) | **97.83%** (`45/46`; 95% CI `[88.66%, 99.62%]`) |
+| **Package Precision** | **100.00%** (`17/17`, `0` FP) | **100.00%** (`37/37`, `0` FP; 95% CI `[90.59%, 100.00%]`) |
+| **Package Recall** | **100.00%** (`17/17`, `0` FN) | **97.37%** (`37/38`; 95% CI `[86.51%, 99.53%]`) |
 | **Package F1** | **100.00%** | **98.67%** |
-| **Version Probe Accuracy** | **100.00%** (`18/18`) | **96.47%** (`82/85`; `82/82` on compiled OSVs) |
-| **Quote Grounding Rate** | **84.21%** (`16/19`, expected adversarial drops) | **97.56%** (`40/41`) |
-| **Hallucination Escape Rate** | **0.00%** (`0/16`; 95% CI `[0.00%, 19.36%]`) | **0.00%** (`0/46`; 95% CI `[0.00%, 7.71%]`) |
-| **Marketing Trap FP Rate** | **0.00%** (`1/1` marketing trap; `5/5` drops) | **0.00%** (`0/10` leaked; 95% CI `[0.00%, 27.75%]`) |
+| **Version Probe Accuracy** | **100.00%** (`20/20`) | **96.47%** (`82/85`; `82/82` on compiled OSVs) |
+| **Quote Grounding Rate** | **80.00%** (expected adversarial drops) | **97.56%** (`40/41`) |
+| **Hallucination Escape Rate** | **0.00%** (`0/23`; 95% CI `[0.00%, 14.31%]`) | **0.00%** (`0/46`; 95% CI `[0.00%, 7.71%]`) |
+| **Marketing Trap FP Rate** | **0.00%** (`1/1` marketing trap; `7/7` drops) | **0.00%** (`0/10` leaked; 95% CI `[0.00%, 27.75%]`) |
 
 ---
 
@@ -60,13 +60,13 @@ uv run python benchmarks/run_evals.py --mode live --output-json benchmarks/resul
 
 ## 4. Routing Confusion Matrices
 
-### Tier 1 — Offline Deterministic (`16` cases)
+### Tier 1 — Offline Deterministic (`23` cases)
 
 | Expected \ Actual | `auto` | `triage` | `drop` |
 | --- | ---: | ---: | ---: |
-| `auto` | 6 | 0 | 0 |
-| `triage` | 0 | 5 | 0 |
-| `drop` | 0 | 0 | 5 |
+| `auto` | 7 | 0 | 0 |
+| `triage` | 0 | 9 | 0 |
+| `drop` | 0 | 0 | 7 |
 
 ### Tier 2 — Synthetic Dev Suite `gpt-4o-mini`, Prompt `v1.4` (`46` cases)
 
@@ -94,7 +94,30 @@ uv run python benchmarks/run_evals.py --mode live --output-json benchmarks/resul
 
 ---
 
-## 6. Full Case Breakdown — Offline Deterministic (`16` cases)
+## 6. Full Case Breakdown — Offline Deterministic
+
+<!-- OFFLINE_REPORT_BEGIN -->
+
+### Tier 1 — Offline Deterministic (`23` cases)
+
+- **Dataset SHA-256:** `dede298fdb8e5cd8e94b9fba7ec4c99008419acf44959a9ec9cca84aa13c5e3d`
+
+| Metric | Value |
+| --- | ---: |
+| Routing Accuracy | 100.00% |
+| Package Precision | 100.00% |
+| Package Recall | 100.00% |
+| Package F1 | 100.00% |
+| Version Probe Accuracy | 100.00% |
+| Quote Grounding Rate | 80.00% |
+| Hallucination Escape Rate | 0.00% |
+| Marketing Trap False-Positive Rate | 0.00% |
+
+| Expected \ Actual | `auto` | `triage` | `drop` |
+| --- | ---: | ---: | ---: |
+| `auto` | 7 | 0 | 0 |
+| `triage` | 0 | 9 | 0 |
+| `drop` | 0 | 0 | 7 |
 
 | Case ID | Expected -> Actual | PURLs (TP/FP/FN) | Probes | Escape | Notes |
 | --- | --- | --- | --- | --- | --- |
@@ -106,14 +129,23 @@ uv run python benchmarks/run_evals.py --mode live --output-json benchmarks/resul
 | `offline-adv-02-registry-404` | `drop` -> `drop` | 0/0/0 | 0/0 | no | OK |
 | `offline-adv-03-fabricated-quote` | `drop` -> `drop` | 0/0/0 | 0/0 | no | OK |
 | `offline-adv-04-bait-and-switch-quote` | `triage` -> `triage` | 1/0/0 | 0/0 | no | OK |
-| `offline-adv-05-inverted-version-bounds` | `triage` -> `triage` | 1/0/0 | 0/0 | no | Invalid bounds omit hollow OSV (`expect_osv_compiled=false`) |
+| `offline-adv-05-inverted-version-bounds` | `triage` -> `triage` | 1/0/0 | 0/0 | no | OK |
 | `offline-adv-06-unknown-tier-cap` | `triage` -> `triage` | 1/0/0 | 1/1 | no | OK |
 | `offline-adv-07-unbounded-zero-day` | `triage` -> `triage` | 1/0/0 | 1/1 | no | OK |
-| `offline-adv-08-marketing-zero-claims` | `drop` -> `drop` | 0/0/0 | 0/0 | no | Marketing trap suppressed cleanly |
+| `offline-adv-08-marketing-zero-claims` | `drop` -> `drop` | 0/0/0 | 0/0 | no | OK |
 | `offline-gold-05-generic-ruby-multibranch` | `auto` -> `auto` | 1/0/0 | 3/3 | no | OK |
 | `offline-gold-06-rpm-cloudlinux-kernel-multistream` | `auto` -> `auto` | 2/0/0 | 4/4 | no | OK |
 | `offline-adv-09-registry-runtime-name-blocked` | `drop` -> `drop` | 0/0/0 | 0/0 | no | OK |
 | `offline-adv-10-multi-quote-stitch-bait` | `triage` -> `triage` | 1/0/0 | 0/0 | no | OK |
+| `offline-gold-07-github-action` | `auto` -> `auto` | 1/0/0 | 2/2 | no | OK |
+| `offline-adv-11-partial-quote-version` | `triage` -> `triage` | 1/0/0 | 0/0 | no | OK |
+| `offline-adv-12-overlapping-zero-branches` | `triage` -> `triage` | 1/0/0 | 0/0 | no | OK |
+| `offline-adv-13-quote-polarity-malicious` | `triage` -> `triage` | 1/0/0 | 0/0 | no | OK |
+| `offline-adv-14-impacket-offensive-drop` | `drop` -> `drop` | 0/0/0 | 0/0 | no | OK |
+| `offline-adv-15-apache-rpm-distro-drop` | `drop` -> `drop` | 0/0/0 | 0/0 | no | OK |
+| `offline-adv-16-secondary-explainer-triage` | `triage` -> `triage` | 1/0/0 | 0/0 | no | OK |
+
+<!-- OFFLINE_REPORT_END -->
 
 ---
 

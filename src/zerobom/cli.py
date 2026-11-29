@@ -2,61 +2,113 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import ExitStack, suppress
+from dataclasses import dataclass
 from enum import StrEnum
+from importlib import import_module
 from io import StringIO
 from pathlib import Path
-from typing import Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, cast
 
 import typer
-from rich.console import Console
-from rich.table import Table
-from rich.text import Text
 
-from zerobom import __version__
-from zerobom.backends import (
-    BackendError,
-    BackendRegistry,
-    InventoryBackend,
-    SbomParseError,
-    parse_backend_options,
-)
-from zerobom.extract import ExtractionError, Extractor, OpenAICompatConfig, OpenAICompatExtractor
-from zerobom.ingest import FetchError, IngestStateStore, SafeHttpFetcher, load_sources_config
-from zerobom.models import (
-    CredibilityReport,
-    OsvAdvisory,
-    PipelineOutcome,
-    SourceTier,
-)
-from zerobom.outputs import (
-    DEFAULT_GITHUB_API_URL,
-    AlertDeliveryError,
-    GitHubIssueError,
-    GitHubIssueSyncer,
-    SlackNotifier,
-    WebhookNotifier,
-    render_json_outcomes,
-    render_sarif,
-    render_terminal_outcomes,
-)
-from zerobom.pipeline import check_url, run_offline_demo, scan_osv_files, watch_feeds
-from zerobom.triage import (
-    TriageActionHandler,
-    TriageError,
-    TriageQueueStore,
-    TriageStatus,
-    TriageWebhookServer,
-    run_socket_mode_worker,
-)
-from zerobom.verify import HttpRegistryChecker, RegistryChecker
+from zerobom._enums import SourceTier, TriageStatus
+from zerobom._version import __version__
+
+if TYPE_CHECKING:
+    from zerobom.backends import (
+        InventoryBackend,
+    )
+    from zerobom.extract import (
+        Extractor,
+        OpenAICompatExtractor,
+    )
+    from zerobom.ingest import IngestStateStore, SafeHttpFetcher
+    from zerobom.models import (
+        PipelineOutcome,
+        WatchItemError,
+    )
+    from zerobom.outputs import (
+        GitHubIssueSyncer,
+        SlackNotifier,
+        WebhookNotifier,
+    )
+    from zerobom.triage import (
+        TriageQueueStore,
+    )
+    from zerobom.verify import HttpRegistryChecker, RegistryChecker
+
+_LAZY_IMPORTS: dict[str, str] = {
+    "Console": "rich.console",
+    "Table": "rich.table",
+    "Text": "rich.text",
+    "BackendError": "zerobom.backends",
+    "BackendRegistry": "zerobom.backends",
+    "SbomParseError": "zerobom.backends",
+    "parse_backend_options": "zerobom.backends",
+    "ExtractionError": "zerobom.extract",
+    "OpenAICompatConfig": "zerobom.extract",
+    "OpenAICompatExtractor": "zerobom.extract",
+    "FetchError": "zerobom.ingest",
+    "IngestStateStore": "zerobom.ingest",
+    "SafeHttpFetcher": "zerobom.ingest",
+    "load_sources_config": "zerobom.ingest",
+    "CredibilityReport": "zerobom.models",
+    "OsvAdvisory": "zerobom.models",
+    "PipelineOutcome": "zerobom.models",
+    "RoutingDecision": "zerobom.models",
+    "WatchItemError": "zerobom.models",
+    "DEFAULT_GITHUB_API_URL": "zerobom.outputs",
+    "AlertDeliveryError": "zerobom.outputs",
+    "GitHubIssueError": "zerobom.outputs",
+    "GitHubIssueSyncer": "zerobom.outputs",
+    "SlackNotifier": "zerobom.outputs",
+    "WebhookNotifier": "zerobom.outputs",
+    "classify_alert_event": "zerobom.outputs",
+    "render_github_issue": "zerobom.outputs",
+    "render_json_outcomes": "zerobom.outputs",
+    "render_sarif": "zerobom.outputs",
+    "render_terminal_outcomes": "zerobom.outputs",
+    "check_url": "zerobom.pipeline",
+    "run_offline_demo": "zerobom.pipeline",
+    "scan_osv_files": "zerobom.pipeline",
+    "watch_feeds_report": "zerobom.pipeline",
+    "TriageActionHandler": "zerobom.triage",
+    "TriageError": "zerobom.triage",
+    "TriageQueueStore": "zerobom.triage",
+    "TriageWebhookServer": "zerobom.triage",
+    "run_socket_mode_worker": "zerobom.triage",
+    "validate_triage_id": "zerobom.triage",
+    "HttpRegistryChecker": "zerobom.verify",
+}
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily resolve heavy CLI dependencies only when a subcommand executes."""
+    module_path = _LAZY_IMPORTS.get(name)
+    if module_path is not None:
+        mod = import_module(module_path)
+        value = getattr(mod, name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module 'zerobom.cli' has no attribute {name!r}")
+
+
+def _lazy(name: str) -> Any:
+    """Resolve a lazily imported symbol while honoring test monkeypatches."""
+    if name in globals():
+        return globals()[name]
+    return __getattr__(name)
+
 
 EXIT_OK = 0
 EXIT_VULNERABLE = 1
 EXIT_ERROR = 2
+EXIT_PARTIAL_FAILURE = 3
 
 
 class OutputFormat(StrEnum):
@@ -113,19 +165,23 @@ def _main_callback(
 
 def _create_fetcher() -> SafeHttpFetcher:
     """Factory hook constructing the default SSRF-hardened HTTP fetcher."""
-    return SafeHttpFetcher()
+    fetcher_cls = _lazy("SafeHttpFetcher")
+    return cast("SafeHttpFetcher", fetcher_cls())
 
 
 def _create_extractor() -> OpenAICompatExtractor:
     """Factory hook constructing the default OpenAI-compatible extractor from env vars."""
-    return OpenAICompatExtractor(OpenAICompatConfig.from_env())
+    cfg_cls = _lazy("OpenAICompatConfig")
+    ext_cls = _lazy("OpenAICompatExtractor")
+    return cast("OpenAICompatExtractor", ext_cls(cfg_cls.from_env()))
 
 
 def _create_registry_checker(verify_registry: bool) -> HttpRegistryChecker | None:
     """Factory hook constructing an upstream registry checker when enabled."""
     if not verify_registry:
         return None
-    return HttpRegistryChecker()
+    checker_cls = _lazy("HttpRegistryChecker")
+    return cast("HttpRegistryChecker", checker_cls())
 
 
 def _create_backend(
@@ -136,7 +192,8 @@ def _create_backend(
     backend_config: Path | None = None,
 ) -> InventoryBackend | None:
     """Instantiate an inventory backend plugin by name from ``zerobom.backends``."""
-    config = parse_backend_options(backend_opts, config_path=backend_config)
+    parse_opts = _lazy("parse_backend_options")
+    config = parse_opts(backend_opts, config_path=backend_config)
     if sbom_path is not None:
         config["paths"] = sbom_path
 
@@ -145,10 +202,10 @@ def _create_backend(
     ):
         return None
 
-    registry = BackendRegistry()
+    registry = _lazy("BackendRegistry")()
     if config:
-        return registry.create(backend_name, config=config)
-    return registry.create(backend_name)
+        return cast("InventoryBackend", registry.create(backend_name, config=config))
+    return cast("InventoryBackend", registry.create(backend_name))
 
 
 def _require_configured_backend(
@@ -159,7 +216,7 @@ def _require_configured_backend(
     backend_config: Path | None = None,
 ) -> None:
     """Validate backend config and require ``--sbom`` when using ``local_sbom``."""
-    config = parse_backend_options(backend_opts, config_path=backend_config)
+    config = _lazy("parse_backend_options")(backend_opts, config_path=backend_config)
     if sbom_path is not None:
         return
     if backend_name == "local_sbom" and not any(
@@ -198,12 +255,12 @@ def _emit_outcomes(
             _validate_output_path(candidate)
 
     json_text = (
-        render_json_outcomes(outcomes)
+        cast("str", _lazy("render_json_outcomes")(outcomes))
         if json_out is not None or output_format == OutputFormat.JSON
         else None
     )
     sarif_text = (
-        render_sarif(outcomes)
+        cast("str", _lazy("render_sarif")(outcomes))
         if sarif_out is not None or output_format == OutputFormat.SARIF
         else None
     )
@@ -232,25 +289,337 @@ def _emit_outcomes(
             typer.echo(sarif_text)
         return
 
+    render_terminal = _lazy("render_terminal_outcomes")
     if output_path is not None:
         buffer = StringIO()
-        console = Console(file=buffer, no_color=True, width=120)
-        render_terminal_outcomes(outcomes, console=console)
+        console_cls = _lazy("Console")
+        console = console_cls(file=buffer, no_color=True, width=120)
+        render_terminal(outcomes, console=console)
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(buffer.getvalue(), encoding="utf-8")
     else:
-        render_terminal_outcomes(outcomes)
+        render_terminal(outcomes)
 
 
 def _exit_code_for_outcomes(
     outcomes: Sequence[PipelineOutcome],
     *,
     fail_on_hits: bool,
+    has_partial_errors: bool = False,
 ) -> int:
     """Determine deterministic CI exit code from pipeline outcomes."""
     if fail_on_hits and any(outcome.has_vulnerable_hits for outcome in outcomes):
         return EXIT_VULNERABLE
+    if has_partial_errors:
+        return EXIT_PARTIAL_FAILURE
     return EXIT_OK
+
+
+def _sink_key(prefix: str, target: str) -> str:
+    """Build an opaque non-secret SQLite outbox key for a delivery target."""
+    digest = hashlib.sha256(target.encode("utf-8")).hexdigest()[:12]
+    return f"{prefix}:{digest}"
+
+
+@dataclass(frozen=True)
+class _NotifierEntry:
+    channel: str
+    sink_key: str
+    target_label: str
+    notifier: WebhookNotifier | SlackNotifier
+
+
+class _WatchAlertCoordinator:
+    """Coordinate isolated alert sinks and optional SQLite outbox retries for ``watch``."""
+
+    def __init__(
+        self,
+        stack: ExitStack,
+        *,
+        triage_db: Path | None,
+        webhook_url: str | None,
+        webhook_secret: str | None,
+        slack_webhook_url: str | None,
+        allow_private_webhook: bool,
+        github_repo: str | None,
+        github_token: str | None,
+        github_api_url: str | None,
+        github_issue_triage: bool,
+    ) -> None:
+        triage_store_cls = _lazy("TriageQueueStore")
+        self.triage_store: TriageQueueStore | None = (
+            cast("TriageQueueStore", triage_store_cls(triage_db)) if triage_db is not None else None
+        )
+        self.triage_sink_key = (
+            _sink_key("triage", str(triage_db.resolve())) if triage_db is not None else None
+        )
+        self.triage_target = str(triage_db) if triage_db is not None else "triage"
+
+        resolved_wh_url = (webhook_url or os.environ.get("ZEROBOM_WEBHOOK_URL") or "").strip()
+        resolved_slack_url = (
+            slack_webhook_url or os.environ.get("ZEROBOM_SLACK_WEBHOOK_URL") or ""
+        ).strip()
+        notifiers = _build_alert_notifiers(
+            stack,
+            webhook_url=webhook_url,
+            webhook_secret=webhook_secret,
+            slack_webhook_url=slack_webhook_url,
+            allow_private_webhook=allow_private_webhook,
+        )
+        slack_cls = _lazy("SlackNotifier")
+        entries: list[_NotifierEntry] = []
+        for notifier in notifiers:
+            if isinstance(notifier, slack_cls):
+                entries.append(
+                    _NotifierEntry(
+                        channel="slack",
+                        sink_key=_sink_key("slack", resolved_slack_url or "slack"),
+                        target_label="slack",
+                        notifier=notifier,
+                    )
+                )
+            else:
+                entries.append(
+                    _NotifierEntry(
+                        channel="webhook",
+                        sink_key=_sink_key("webhook", resolved_wh_url or "webhook"),
+                        target_label="webhook",
+                        notifier=notifier,
+                    )
+                )
+        self.notifiers = tuple(entries)
+
+        resolved_gh_repo = (github_repo or os.environ.get("ZEROBOM_GITHUB_REPO") or "").strip()
+        resolved_gh_token = (
+            github_token
+            or os.environ.get("ZEROBOM_GITHUB_TOKEN")
+            or os.environ.get("GITHUB_TOKEN")
+            or ""
+        ).strip()
+        default_gh_api = cast("str", _lazy("DEFAULT_GITHUB_API_URL"))
+        resolved_gh_api = (
+            github_api_url or os.environ.get("ZEROBOM_GITHUB_API_URL") or default_gh_api
+        )
+        self.github_issue_triage = github_issue_triage
+        self.github_repo = resolved_gh_repo or None
+        self.github_sink_key = _sink_key("github", resolved_gh_repo) if resolved_gh_repo else None
+        self.gh_syncer: GitHubIssueSyncer | None = None
+        if resolved_gh_repo:
+            if not resolved_gh_token:
+                gh_err_cls = _lazy("GitHubIssueError")
+                raise cast("type[Exception]", gh_err_cls)(
+                    "GitHub token is required when --github-repo is set "
+                    "(pass --github-token or set ZEROBOM_GITHUB_TOKEN / GITHUB_TOKEN)."
+                )
+            syncer = _create_github_syncer(
+                resolved_gh_repo,
+                resolved_gh_token,
+                api_base_url=resolved_gh_api,
+                include_triage=github_issue_triage,
+            )
+            stack.enter_context(syncer)
+            self.gh_syncer = syncer
+
+    def triggered_sink_keys(self, outcome: PipelineOutcome) -> tuple[str, ...]:
+        """Return deterministic outbox sink keys that should receive ``outcome``."""
+        if outcome.osv is None:
+            return ()
+        routing_enum = _lazy("RoutingDecision")
+        classify_fn = _lazy("classify_alert_event")
+        render_gh_fn = _lazy("render_github_issue")
+        keys: list[str] = []
+        if (
+            self.triage_sink_key is not None
+            and outcome.credibility is not None
+            and outcome.credibility.routing == routing_enum.TRIAGE
+        ):
+            keys.append(self.triage_sink_key)
+        if classify_fn(outcome) is not None:
+            for entry in self.notifiers:
+                keys.append(entry.sink_key)
+        if (
+            self.github_sink_key is not None
+            and render_gh_fn(outcome, include_triage=self.github_issue_triage) is not None
+        ):
+            keys.append(self.github_sink_key)
+        return tuple(keys)
+
+    def _resolve_triage_id(
+        self,
+        advisory_id: str | None,
+        triage_ids: dict[str, str],
+    ) -> str | None:
+        if advisory_id is None:
+            return None
+        if advisory_id in triage_ids:
+            return triage_ids[advisory_id]
+        if self.triage_store is not None:
+            from zerobom.triage import TriageError
+
+            validate_fn = _lazy("validate_triage_id")
+            try:
+                rec = self.triage_store.get(validate_fn(advisory_id))
+            except TriageError:
+                return None
+            if rec is not None:
+                triage_ids[advisory_id] = rec.triage_id
+                return rec.triage_id
+        return None
+
+    def _deliver_notifier(
+        self,
+        entry: _NotifierEntry,
+        outcome: PipelineOutcome,
+        triage_ids: dict[str, str],
+    ) -> None:
+        store = self.triage_store
+        dedup_fn: Callable[[str, str], bool] | None = (
+            (lambda tid, dig, s=store, ch=entry.channel: s.should_notify(tid, dig, channel=ch))
+            if store is not None
+            else None
+        )
+        mark_fn: Callable[[str, str], None] | None = (
+            (lambda tid, dig, s=store, ch=entry.channel: s.mark_notified(tid, dig, channel=ch))
+            if store is not None
+            else None
+        )
+        adv_id = outcome.osv.id if outcome.osv is not None else None
+        triage_id = self._resolve_triage_id(adv_id, triage_ids)
+        entry.notifier.send_outcome(
+            outcome,
+            triage_id=triage_id,
+            dedup_check=dedup_fn,
+            on_sent=mark_fn,
+        )
+
+    def deliver(
+        self,
+        outcomes: Sequence[PipelineOutcome],
+        *,
+        state_store: IngestStateStore | None,
+    ) -> tuple[WatchItemError, ...]:
+        """Deliver alerts via persistent outbox retries or isolated direct sink calls."""
+        from zerobom.models import PipelineOutcome as PipelineOutcomeModel
+        from zerobom.models import WatchItemError as WatchItemErrorModel
+        from zerobom.outputs import AlertDeliveryError, GitHubIssueError
+        from zerobom.triage import TriageError
+
+        errors: list[WatchItemError] = []
+        triage_ids: dict[str, str] = {}
+
+        if state_store is not None:
+            if self.triage_store is not None and self.triage_sink_key is not None:
+                for rec in state_store.pending_deliveries(sink_key=self.triage_sink_key):
+                    try:
+                        outcome = PipelineOutcomeModel.model_validate_json(rec.outcome_json)
+                        queued = self.triage_store.enqueue_outcome(outcome)
+                        if queued is not None:
+                            triage_ids[queued.advisory_id] = queued.triage_id
+                        state_store.mark_delivered(
+                            rec.advisory_id, rec.content_sha256, rec.sink_key
+                        )
+                    except (TriageError, ValueError) as exc:
+                        state_store.mark_delivery_failed(
+                            rec.advisory_id, rec.content_sha256, rec.sink_key, str(exc)
+                        )
+                        errors.append(
+                            WatchItemErrorModel(
+                                stage="alert",
+                                source_name="triage_db",
+                                target=self.triage_target,
+                                error=str(exc),
+                            )
+                        )
+
+            for entry in self.notifiers:
+                for rec in state_store.pending_deliveries(sink_key=entry.sink_key):
+                    try:
+                        outcome = PipelineOutcomeModel.model_validate_json(rec.outcome_json)
+                        self._deliver_notifier(entry, outcome, triage_ids)
+                        state_store.mark_delivered(
+                            rec.advisory_id, rec.content_sha256, rec.sink_key
+                        )
+                    except (AlertDeliveryError, TriageError, ValueError) as exc:
+                        state_store.mark_delivery_failed(
+                            rec.advisory_id, rec.content_sha256, rec.sink_key, str(exc)
+                        )
+                        errors.append(
+                            WatchItemErrorModel(
+                                stage="alert",
+                                source_name=entry.channel,
+                                target=entry.target_label,
+                                error=str(exc),
+                            )
+                        )
+
+            if self.gh_syncer is not None and self.github_sink_key is not None:
+                for rec in state_store.pending_deliveries(sink_key=self.github_sink_key):
+                    try:
+                        outcome = PipelineOutcomeModel.model_validate_json(rec.outcome_json)
+                        self.gh_syncer.sync_outcome(outcome)
+                        state_store.mark_delivered(
+                            rec.advisory_id, rec.content_sha256, rec.sink_key
+                        )
+                    except (GitHubIssueError, ValueError) as exc:
+                        state_store.mark_delivery_failed(
+                            rec.advisory_id, rec.content_sha256, rec.sink_key, str(exc)
+                        )
+                        errors.append(
+                            WatchItemErrorModel(
+                                stage="alert",
+                                source_name="github_issue",
+                                target=self.github_repo or "github",
+                                error=str(exc),
+                            )
+                        )
+            return tuple(errors)
+
+        # Direct isolated delivery when no --state-db outbox store is configured.
+        if self.triage_store is not None:
+            for outcome in outcomes:
+                try:
+                    queued = self.triage_store.enqueue_outcome(outcome)
+                    if queued is not None:
+                        triage_ids[queued.advisory_id] = queued.triage_id
+                except TriageError as exc:
+                    errors.append(
+                        WatchItemErrorModel(
+                            stage="alert",
+                            source_name="triage_db",
+                            target=self.triage_target,
+                            error=str(exc),
+                        )
+                    )
+
+        for entry in self.notifiers:
+            for outcome in outcomes:
+                try:
+                    self._deliver_notifier(entry, outcome, triage_ids)
+                except AlertDeliveryError as exc:
+                    errors.append(
+                        WatchItemErrorModel(
+                            stage="alert",
+                            source_name=entry.channel,
+                            target=entry.target_label,
+                            error=str(exc),
+                        )
+                    )
+
+        if self.gh_syncer is not None:
+            for outcome in outcomes:
+                try:
+                    self.gh_syncer.sync_outcome(outcome)
+                except GitHubIssueError as exc:
+                    errors.append(
+                        WatchItemErrorModel(
+                            stage="alert",
+                            source_name="github_issue",
+                            target=self.github_repo or "github",
+                            error=str(exc),
+                        )
+                    )
+
+        return tuple(errors)
 
 
 def _build_alert_notifiers(
@@ -266,17 +635,22 @@ def _build_alert_notifiers(
     resolved_wh_secret = webhook_secret or os.environ.get("ZEROBOM_WEBHOOK_SECRET") or None
     resolved_slack_url = slack_webhook_url or os.environ.get("ZEROBOM_SLACK_WEBHOOK_URL") or None
 
+    webhook_cls = _lazy("WebhookNotifier")
+    slack_cls = _lazy("SlackNotifier")
     notifiers: list[WebhookNotifier | SlackNotifier] = []
     if resolved_wh_url and resolved_wh_url.strip():
-        wh_notifier = WebhookNotifier(
-            resolved_wh_url,
-            signing_secret=resolved_wh_secret,
-            allow_private_targets=allow_private_webhook,
+        wh_notifier = cast(
+            "WebhookNotifier",
+            webhook_cls(
+                resolved_wh_url,
+                signing_secret=resolved_wh_secret,
+                allow_private_targets=allow_private_webhook,
+            ),
         )
         stack.enter_context(wh_notifier)
         notifiers.append(wh_notifier)
     if resolved_slack_url and resolved_slack_url.strip():
-        slack_notifier = SlackNotifier(resolved_slack_url)
+        slack_notifier = cast("SlackNotifier", slack_cls(resolved_slack_url))
         stack.enter_context(slack_notifier)
         notifiers.append(slack_notifier)
     return tuple(notifiers)
@@ -290,11 +664,15 @@ def _create_github_syncer(
     include_triage: bool,
 ) -> GitHubIssueSyncer:
     """Factory hook constructing the GitHub REST issue synchronizer."""
-    return GitHubIssueSyncer(
-        repo,
-        token,
-        api_base_url=api_base_url,
-        include_triage=include_triage,
+    syncer_cls = _lazy("GitHubIssueSyncer")
+    return cast(
+        "GitHubIssueSyncer",
+        syncer_cls(
+            repo,
+            token,
+            api_base_url=api_base_url,
+            include_triage=include_triage,
+        ),
     )
 
 
@@ -312,7 +690,8 @@ def _dispatch_alerts_and_triage(
     github_issue_triage: bool = False,
 ) -> None:
     """Enqueue TRIAGE advisories when enabled and deliver deduplicated outbound alerts."""
-    store = TriageQueueStore(triage_db) if triage_db is not None else None
+    triage_store_cls = _lazy("TriageQueueStore")
+    store = triage_store_cls(triage_db) if triage_db is not None else None
     triage_ids: dict[str, str] = {}
     if store is not None:
         for outcome in outcomes:
@@ -327,9 +706,9 @@ def _dispatch_alerts_and_triage(
         or os.environ.get("GITHUB_TOKEN")
         or None
     )
-    resolved_gh_api = (
-        github_api_url or os.environ.get("ZEROBOM_GITHUB_API_URL") or DEFAULT_GITHUB_API_URL
-    )
+    default_gh_api = cast("str", _lazy("DEFAULT_GITHUB_API_URL"))
+    resolved_gh_api = github_api_url or os.environ.get("ZEROBOM_GITHUB_API_URL") or default_gh_api
+    slack_cls = _lazy("SlackNotifier")
 
     with ExitStack() as stack:
         notifiers = _build_alert_notifiers(
@@ -340,7 +719,7 @@ def _dispatch_alerts_and_triage(
             allow_private_webhook=allow_private_webhook,
         )
         for notifier in notifiers:
-            channel = "slack" if isinstance(notifier, SlackNotifier) else "webhook"
+            channel = "slack" if isinstance(notifier, slack_cls) else "webhook"
             dedup_fn = (
                 (lambda tid, dig, s=store, ch=channel: s.should_notify(tid, dig, channel=ch))
                 if store is not None
@@ -360,7 +739,8 @@ def _dispatch_alerts_and_triage(
 
         if resolved_gh_repo is not None:
             if not resolved_gh_token or not resolved_gh_token.strip():
-                raise GitHubIssueError(
+                gh_err_cls = _lazy("GitHubIssueError")
+                raise cast("type[Exception]", gh_err_cls)(
                     "GitHub token is required when --github-repo is set "
                     "(pass --github-token or set ZEROBOM_GITHUB_TOKEN / GITHUB_TOKEN)."
                 )
@@ -394,8 +774,10 @@ def demo(
     ] = None,
 ) -> None:
     """Run an offline end-to-end demonstration using bundled pre-CVE and SBOM fixtures."""
+    from zerobom.backends import SbomParseError
+
     try:
-        outcome = run_offline_demo()
+        outcome = cast("PipelineOutcome", _lazy("run_offline_demo")())
         _emit_outcomes(
             (outcome,),
             output_format=format,
@@ -502,6 +884,10 @@ def scan(
     ] = True,
 ) -> None:
     """Deterministically scan an inventory against OSV JSON advisories with zero LLM calls."""
+    from zerobom.backends import BackendError, SbomParseError
+    from zerobom.outputs import AlertDeliveryError
+    from zerobom.triage import TriageError
+
     try:
         with ExitStack() as stack:
             inv_backend = _create_backend(
@@ -513,7 +899,10 @@ def scan(
             if inv_backend is None:
                 raise ValueError("--sbom is required when using the 'local_sbom' backend.")
             _register_backend_cleanup(stack, inv_backend)
-            outcomes = scan_osv_files(osv, backend=inv_backend)
+            outcomes = cast(
+                "list[PipelineOutcome]",
+                _lazy("scan_osv_files")(osv, backend=inv_backend),
+            )
         _dispatch_alerts_and_triage(
             outcomes,
             triage_db=None,
@@ -660,6 +1049,12 @@ def check(
     ] = True,
 ) -> None:
     """Fetch a single advisory URL, verify claims deterministically, and match inventory."""
+    from zerobom.backends import BackendError, SbomParseError
+    from zerobom.extract import ExtractionError
+    from zerobom.ingest import FetchError
+    from zerobom.outputs import AlertDeliveryError
+    from zerobom.triage import TriageError
+
     try:
         with ExitStack() as stack:
             inv_backend = _create_backend(
@@ -676,16 +1071,19 @@ def check(
             if raw_checker is not None:
                 checker = stack.enter_context(raw_checker)
 
-            outcome = check_url(
-                url,
-                fetcher=fetcher,
-                extractor=extractor,
-                backend=inv_backend,
-                source_name=source_name,
-                source_tier=tier,
-                registry_checker=checker,
-                run_prefilter=not skip_prefilter,
-                query_on_triage=include_triage,
+            outcome = cast(
+                "PipelineOutcome",
+                _lazy("check_url")(
+                    url,
+                    fetcher=fetcher,
+                    extractor=extractor,
+                    backend=inv_backend,
+                    source_name=source_name,
+                    source_tier=tier,
+                    registry_checker=checker,
+                    run_prefilter=not skip_prefilter,
+                    query_on_triage=include_triage,
+                ),
             )
         _dispatch_alerts_and_triage(
             (outcome,),
@@ -840,13 +1238,18 @@ def watch(
     ] = True,
 ) -> None:
     """Poll configured security blog feeds for new or edited advisories and match inventory."""
+    from zerobom.backends import BackendError, SbomParseError
+    from zerobom.outputs import AlertDeliveryError, GitHubIssueError
+    from zerobom.triage import TriageError
+
     try:
         if sbom is not None and sbom_dir is not None:
             raise ValueError("Pass either --sbom or --sbom-dir, not both.")
         resolved_sbom = sbom if sbom is not None else sbom_dir
 
-        sources_cfg = load_sources_config(feeds)
-        store = IngestStateStore(state_db) if state_db is not None else None
+        sources_cfg = _lazy("load_sources_config")(feeds)
+        state_store_cls = _lazy("IngestStateStore")
+        store = state_store_cls(state_db) if state_db is not None else None
 
         with ExitStack() as stack:
             inv_backend = _create_backend(
@@ -862,8 +1265,20 @@ def watch(
             raw_checker = _create_registry_checker(verify_registry)
             if raw_checker is not None:
                 checker = stack.enter_context(raw_checker)
+            coordinator = _WatchAlertCoordinator(
+                stack,
+                triage_db=triage_db,
+                webhook_url=webhook_url,
+                webhook_secret=webhook_secret,
+                slack_webhook_url=slack_webhook_url,
+                allow_private_webhook=allow_private_webhook,
+                github_repo=github_repo,
+                github_token=github_token,
+                github_api_url=github_api_url,
+                github_issue_triage=github_issue_triage,
+            )
 
-            outcomes = watch_feeds(
+            report = _lazy("watch_feeds_report")(
                 sources_cfg.feeds,
                 fetcher=fetcher,
                 extractor=extractor,
@@ -871,45 +1286,48 @@ def watch(
                 state_store=store,
                 registry_checker=checker,
                 query_on_triage=include_triage,
+                outcome_sink_keys=coordinator.triggered_sink_keys if store is not None else None,
             )
-        _dispatch_alerts_and_triage(
-            outcomes,
-            triage_db=triage_db,
-            webhook_url=webhook_url,
-            webhook_secret=webhook_secret,
-            slack_webhook_url=slack_webhook_url,
-            allow_private_webhook=allow_private_webhook,
-            github_repo=github_repo,
-            github_token=github_token,
-            github_api_url=github_api_url,
-            github_issue_triage=github_issue_triage,
-        )
+            alert_errors = coordinator.deliver(report.outcomes, state_store=store)
+
+        all_errors = (*report.errors, *alert_errors)
         _emit_outcomes(
-            outcomes,
+            report.outcomes,
             output_format=format,
             output_path=output,
             json_out=json_out,
             sarif_out=sarif_out,
         )
+        for item_err in all_errors:
+            typer.echo(
+                f"Watch warning [{item_err.stage}] ({item_err.source_name} -> "
+                f"{item_err.target}): {item_err.error}",
+                err=True,
+            )
     except (
-        FetchError,
-        ExtractionError,
         SbomParseError,
         BackendError,
         AlertDeliveryError,
+        GitHubIssueError,
         TriageError,
         ValueError,
     ) as exc:
         typer.echo(f"Watch error: {exc}", err=True)
         raise typer.Exit(code=EXIT_ERROR) from exc
 
-    raise typer.Exit(code=_exit_code_for_outcomes(outcomes, fail_on_hits=fail_on_hits))
+    raise typer.Exit(
+        code=_exit_code_for_outcomes(
+            report.outcomes,
+            fail_on_hits=fail_on_hits,
+            has_partial_errors=report.has_errors or bool(alert_errors),
+        )
+    )
 
 
 @app.command()
 def backends() -> None:
     """List discovered ``zerobom.backends`` inventory plugins."""
-    for name in BackendRegistry().list_backends():
+    for name in _lazy("BackendRegistry")().list_backends():
         typer.echo(name)
     raise typer.Exit(code=EXIT_OK)
 
@@ -953,12 +1371,14 @@ def triage_list(
     ] = OutputFormat.TERMINAL,
 ) -> None:
     """List persisted TRIAGE advisories and their review status."""
+    from zerobom.triage import TriageError
+
     try:
         if format == OutputFormat.SARIF:
             raise ValueError(
                 "SARIF format is not supported for 'triage list'; use terminal or json."
             )
-        store = TriageQueueStore(triage_db)
+        store = _lazy("TriageQueueStore")(triage_db)
         items = store.list_items(status=status, limit=limit)
     except (TriageError, ValueError) as exc:
         typer.echo(f"Triage error: {exc}", err=True)
@@ -972,8 +1392,10 @@ def triage_list(
         typer.echo("No triage items found.")
         raise typer.Exit(code=EXIT_OK)
 
-    console = Console()
-    table = Table(title="zerobom Triage Queue")
+    console = _lazy("Console")()
+    table_cls = _lazy("Table")
+    text_cls = _lazy("Text")
+    table = table_cls(title="zerobom Triage Queue")
     table.add_column("ID", style="bold")
     table.add_column("Status")
     table.add_column("Score", justify="right")
@@ -983,12 +1405,12 @@ def triage_list(
     for item in items:
         hits_str = str(item.last_match_count) if item.last_match_count is not None else "-"
         table.add_row(
-            Text(item.triage_id),
-            Text(item.status.value.upper()),
-            Text(f"{item.composite_score:.2f}"),
-            Text(item.source_name),
-            Text(item.title[:60]),
-            Text(hits_str),
+            text_cls(item.triage_id),
+            text_cls(item.status.value.upper()),
+            text_cls(f"{item.composite_score:.2f}"),
+            text_cls(item.source_name),
+            text_cls(item.title[:60]),
+            text_cls(hits_str),
         )
     console.print(table)
     raise typer.Exit(code=EXIT_OK)
@@ -1007,12 +1429,14 @@ def triage_show(
     ] = OutputFormat.TERMINAL,
 ) -> None:
     """Display full details and compiled OSV metadata for one queued triage item."""
+    from zerobom.triage import TriageError
+
     try:
         if format == OutputFormat.SARIF:
             raise ValueError(
                 "SARIF format is not supported for 'triage show'; use terminal or json."
             )
-        store = TriageQueueStore(triage_db)
+        store = _lazy("TriageQueueStore")(triage_db)
         record = store.get(triage_id)
         if record is None:
             raise TriageError(f"Triage item {triage_id!r} was not found.")
@@ -1105,6 +1529,19 @@ def triage_approve(
     ] = True,
 ) -> None:
     """Approve a TRIAGE advisory, run deterministic inventory matching, and alert on hits."""
+    from zerobom.backends import BackendError, SbomParseError
+    from zerobom.models import (
+        CredibilityReport as CredibilityReportModel,
+    )
+    from zerobom.models import (
+        OsvAdvisory as OsvAdvisoryModel,
+    )
+    from zerobom.models import (
+        PipelineOutcome as PipelineOutcomeModel,
+    )
+    from zerobom.outputs import AlertDeliveryError
+    from zerobom.triage import TriageError
+
     try:
         _require_configured_backend(
             backend,
@@ -1112,7 +1549,7 @@ def triage_approve(
             backend_opts=backend_opt or (),
             backend_config=backend_config,
         )
-        store = TriageQueueStore(triage_db)
+        store = _lazy("TriageQueueStore")(triage_db)
         with ExitStack() as stack:
             notifiers = _build_alert_notifiers(
                 stack,
@@ -1121,7 +1558,7 @@ def triage_approve(
                 slack_webhook_url=slack_webhook_url,
                 allow_private_webhook=allow_private_webhook,
             )
-            handler = TriageActionHandler(
+            handler = _lazy("TriageActionHandler")(
                 store,
                 backend_factory=lambda: _create_backend(
                     backend,
@@ -1133,9 +1570,9 @@ def triage_approve(
             )
             result = handler.approve(triage_id, actor=actor, note=note)
 
-        outcome = PipelineOutcome(
-            credibility=CredibilityReport.model_validate_json(result.record.credibility_json),
-            osv=OsvAdvisory.model_validate_json(result.record.osv_json),
+        outcome = PipelineOutcomeModel(
+            credibility=CredibilityReportModel.model_validate_json(result.record.credibility_json),
+            osv=OsvAdvisoryModel.model_validate_json(result.record.osv_json),
             matches=result.matches,
         )
         _emit_outcomes(
@@ -1175,9 +1612,11 @@ def triage_reject(
     ] = None,
 ) -> None:
     """Reject a queued TRIAGE advisory without scanning or alerting."""
+    from zerobom.triage import TriageError
+
     try:
-        store = TriageQueueStore(triage_db)
-        handler = TriageActionHandler(store)
+        store = _lazy("TriageQueueStore")(triage_db)
+        handler = _lazy("TriageActionHandler")(store)
         result = handler.reject(triage_id, actor=actor, note=note)
     except TriageError as exc:
         typer.echo(f"Triage reject error: {exc}", err=True)
@@ -1261,6 +1700,10 @@ def triage_worker(
     ] = False,
 ) -> None:
     """Run the signed HTTP callback or Socket Mode listener for interactive triage buttons."""
+    from zerobom.backends import BackendError
+    from zerobom.outputs import AlertDeliveryError
+    from zerobom.triage import TriageError
+
     try:
         # Fail fast on malformed or missing backend config before opening network sockets.
         _require_configured_backend(
@@ -1269,7 +1712,7 @@ def triage_worker(
             backend_opts=backend_opt or (),
             backend_config=backend_config,
         )
-        store = TriageQueueStore(triage_db)
+        store = _lazy("TriageQueueStore")(triage_db)
 
         with ExitStack() as stack:
             notifiers = _build_alert_notifiers(
@@ -1279,7 +1722,7 @@ def triage_worker(
                 slack_webhook_url=slack_webhook_url,
                 allow_private_webhook=allow_private_webhook,
             )
-            handler = TriageActionHandler(
+            handler = _lazy("TriageActionHandler")(
                 store,
                 backend_factory=lambda: _create_backend(
                     backend,
@@ -1293,7 +1736,7 @@ def triage_worker(
             if transport == WorkerTransport.SOCKET_MODE:
                 resolved_app = app_token or os.environ.get("ZEROBOM_SLACK_APP_TOKEN") or ""
                 resolved_bot = bot_token or os.environ.get("ZEROBOM_SLACK_BOT_TOKEN") or ""
-                stop_event = run_socket_mode_worker(
+                stop_event = _lazy("run_socket_mode_worker")(
                     handler,
                     app_token=resolved_app,
                     bot_token=resolved_bot,
@@ -1311,7 +1754,8 @@ def triage_worker(
                 raise typer.Exit(code=EXIT_OK)
 
             resolved_secret = signing_secret or os.environ.get("ZEROBOM_SLACK_SIGNING_SECRET") or ""
-            with TriageWebhookServer(
+            webhook_server_cls = _lazy("TriageWebhookServer")
+            with webhook_server_cls(
                 handler,
                 signing_secret=resolved_secret,
                 host=host,

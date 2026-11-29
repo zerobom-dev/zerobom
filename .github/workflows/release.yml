@@ -22,6 +22,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Set up uv and Python 3.12
         uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
@@ -56,7 +58,7 @@ jobs:
           mkdir -p dist
           uv build --out-dir dist .
 
-      - name: Verify core sdist boundaries, bundled data fixtures, and isolated wheel execution
+      - name: Verify core sdist boundaries, bundled data fixtures, self-SBOM, and isolated execution
         run: |
           python3 - <<'PY'
           import pathlib, tarfile, zipfile
@@ -79,24 +81,119 @@ jobs:
               for forbidden in ("AGENTS.md", "LAUNCH_KIT.md", "PHASE2_PLAN.md", "ROADMAP.md", "/plugins/", ".cache"):
                   assert not any(forbidden in entry for entry in sdist_names), f"Unexpected {forbidden!r} in core sdist"
           PY
+          rm -rf sbom
+          mkdir -p sbom
           CORE_WHL="$(ls dist/zerobom-[0-9]*.whl)"
+          CORE_SDIST="$(ls dist/zerobom-[0-9]*.tar.gz)"
           SMOKE_VENV="$(mktemp -d)"
           SMOKE_CWD="$(mktemp -d)"
           uv venv "$SMOKE_VENV"
           uv pip install --python "$SMOKE_VENV/bin/python" "$CORE_WHL"
+          SBOM_OUT_DIR="$PWD/sbom"
           (
             cd "$SMOKE_CWD"
             "$SMOKE_VENV/bin/zerobom" --version
             "$SMOKE_VENV/bin/zerobom" demo --json-out "$SMOKE_CWD/wheel-demo.json" --sarif-out "$SMOKE_CWD/wheel-demo.sarif"
             "$SMOKE_VENV/bin/zerobom" backends
+            "$SMOKE_VENV/bin/python" - "$SBOM_OUT_DIR" <<'PY'
+          import importlib.metadata as md
+          import json
+          import pathlib
+          import re
+          import sys
+          import uuid
+          from datetime import UTC, datetime
+
+          out_dir = pathlib.Path(sys.argv[1])
+          zb_dist = md.distribution("zerobom")
+          zb_ver = zb_dist.version
+          components = []
+          for dist in sorted(md.distributions(), key=lambda d: (d.metadata["Name"] or "").lower()):
+              raw_name = dist.metadata["Name"] or ""
+              norm = re.sub(r"[-_.]+", "-", raw_name).lower()
+              purl = f"pkg:pypi/{norm}@{dist.version}"
+              components.append(
+                  {
+                      "type": "library",
+                      "bom-ref": purl,
+                      "name": norm,
+                      "version": dist.version,
+                      "purl": purl,
+                  }
+              )
+          sbom = {
+              "bomFormat": "CycloneDX",
+              "specVersion": "1.5",
+              "serialNumber": f"urn:uuid:{uuid.uuid4()}",
+              "version": 1,
+              "metadata": {
+                  "timestamp": datetime.now(UTC).isoformat(),
+                  "component": {
+                      "type": "application",
+                      "bom-ref": f"pkg:pypi/zerobom@{zb_ver}",
+                      "name": "zerobom",
+                      "version": zb_ver,
+                      "purl": f"pkg:pypi/zerobom@{zb_ver}",
+                  },
+              },
+              "components": components,
+          }
+          sbom_path = out_dir / f"zerobom-{zb_ver}.cdx.json"
+          sbom_path.write_text(json.dumps(sbom, indent=2), encoding="utf-8")
+          pathlib.Path("self-sbom-path.txt").write_text(str(sbom_path), encoding="utf-8")
+          PY
+            SELF_SBOM="$(cat "$SMOKE_CWD/self-sbom-path.txt")"
+            cat > "$SMOKE_CWD/smoke-osv.json" <<'JSON'
+          {
+            "schema_version": "1.6.7",
+            "id": "PRECVE-2026-00000000",
+            "modified": "2026-11-29T00:00:00Z",
+            "summary": "Synthetic self-SBOM dogfood check",
+            "affected": [
+              {
+                "package": {
+                  "ecosystem": "PyPI",
+                  "name": "zerobom",
+                  "purl": "pkg:pypi/zerobom"
+                },
+                "ranges": [
+                  {
+                    "type": "ECOSYSTEM",
+                    "events": [{"introduced": "0.0.0"}, {"fixed": "0.0.1"}]
+                  }
+                ]
+              }
+            ]
+          }
+          JSON
+            "$SMOKE_VENV/bin/zerobom" scan --osv "$SMOKE_CWD/smoke-osv.json" --sbom "$SELF_SBOM" --no-fail-on-hits
           )
           rm -rf "$SMOKE_VENV" "$SMOKE_CWD"
+          SDIST_DIR="$(mktemp -d)"
+          SDIST_VENV="$(mktemp -d)"
+          tar -xzf "$CORE_SDIST" -C "$SDIST_DIR"
+          UNPACKED_ROOT="$(find "$SDIST_DIR" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+          uv venv "$SDIST_VENV"
+          uv pip install --no-sources --python "$SDIST_VENV/bin/python" "$UNPACKED_ROOT" pytest hypothesis jsonschema
+          (
+            cd "$UNPACKED_ROOT"
+            "$SDIST_VENV/bin/pytest" -m "not repo_only and not emulator" -q
+          )
+          rm -rf "$SDIST_DIR" "$SDIST_VENV"
 
       - name: Upload verified core distributions
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: zerobom-dist
-          path: dist/*
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
+
+      - name: Upload CycloneDX 1.5 self-SBOM artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: zerobom-sbom
+          path: sbom/zerobom-*.cdx.json
 
   publish-pypi:
     name: Publish Core to PyPI (OIDC Trusted Publishing)
@@ -132,12 +229,18 @@ jobs:
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: zerobom-dist
-          path: dist
+          path: release-assets
+
+      - name: Download CycloneDX 1.5 self-SBOM
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: zerobom-sbom
+          path: release-assets
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
-          files: dist/*
+          files: release-assets/*
           generate_release_notes: true
 
   build-and-verify-plugins:
@@ -147,6 +250,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Set up uv and Python 3.12
         uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5

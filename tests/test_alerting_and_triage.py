@@ -1433,3 +1433,29 @@ class TestPhase2AlertingAndTriageHardening:
         ):
             assert wh._client.trust_env is False
             assert sk._client.trust_env is False
+
+        # PinnedIpNetworkBackend enforces allow_private_targets vs IMDS link-local block.
+        from zerobom._net import PinnedIpNetworkBackend
+
+        private_backend = PinnedIpNetworkBackend(
+            dns_resolver=lambda _h, _p: ("169.254.169.254",),
+            allow_private_targets=True,
+            block_link_local=True,
+            on_blocked=AlertDeliveryError,
+        )
+        with pytest.raises(AlertDeliveryError, match="link-local"):
+            private_backend.connect_tcp("internal-relay.corp", 443)
+
+        # Default WebhookNotifier blocks a DNS rebind even if validate_webhook_url succeeded.
+        dns_answers = [("93.184.216.34",), ("127.0.0.1",)]
+        with WebhookNotifier(
+            "https://alerts.example.org/hook",
+            dns_resolver=lambda _h, _p: dns_answers.pop(0) if dns_answers else ("127.0.0.1",),
+        ) as pinned_wh:
+            hit = PipelineOutcome(
+                credibility=_make_credibility(RoutingDecision.AUTO),
+                osv=_make_osv("PRECVE-2026-PIN01"),
+                matches=(_make_match(1, "PRECVE-2026-PIN01"),),
+            )
+            with pytest.raises(AlertDeliveryError, match="non-public"):
+                pinned_wh.send_outcome(hit)

@@ -12,15 +12,23 @@ import hashlib
 import html as html_lib
 import ipaddress
 import re
-import socket
 import warnings
-from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urljoin, urlparse
 
 import httpx
 
+from zerobom._net import (
+    DnsResolver as DnsResolver,
+)
+from zerobom._net import (
+    create_pinned_httpx_client,
+    resolve_host_ips,
+)
+from zerobom._net import (
+    is_public_ip as is_public_ip,
+)
 from zerobom._version import DEFAULT_USER_AGENT
 from zerobom.models import RawArticle, SourceTier
 
@@ -47,8 +55,6 @@ _TITLE_TAG_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTA
 _SCRIPT_STYLE_RE = re.compile(r"<(?:script|style)[^>]*>.*?</(?:script|style)>", re.I | re.S)
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _WHITESPACE_RE = re.compile(r"\s+")
-
-DnsResolver = Callable[[str, int], Sequence[str]]
 
 
 class FetchError(RuntimeError):
@@ -85,60 +91,9 @@ class FetchResponse:
 def default_dns_resolver(hostname: str, port: int) -> tuple[str, ...]:
     """Resolve ``hostname`` to unique IP address strings via the system resolver."""
     try:
-        infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+        return resolve_host_ips(hostname, port)
     except OSError as exc:
         raise FetchError(f"DNS resolution failed for host {hostname!r}: {exc}") from exc
-
-    ips: list[str] = []
-    seen: set[str] = set()
-    for info in infos:
-        sockaddr = info[4]
-        if not sockaddr:
-            continue
-        ip_str = str(sockaddr[0])
-        # Strip IPv6 zone identifier if present (e.g., fe80::1%eth0).
-        ip_clean = ip_str.split("%", 1)[0]
-        if ip_clean not in seen:
-            seen.add(ip_clean)
-            ips.append(ip_clean)
-    return tuple(ips)
-
-
-def is_public_ip(ip_str: str) -> bool:
-    """Return True only when ``ip_str`` is a globally routable public IP address.
-
-    Unwraps IPv4-mapped IPv6 addresses (e.g., ``::ffff:169.254.169.254``) and blocks private,
-    loopback, link-local (cloud IMDS), multicast, reserved, and unspecified ranges.
-
-    Args:
-        ip_str: IPv4 or IPv6 literal string.
-
-    Returns:
-        ``True`` if globally routable; ``False`` otherwise.
-    """
-    cleaned = ip_str.strip().split("%", 1)[0]
-    try:
-        ip = ipaddress.ip_address(cleaned)
-    except ValueError:
-        return False
-
-    if isinstance(ip, ipaddress.IPv6Address):
-        if ip.ipv4_mapped is not None:
-            ip = ip.ipv4_mapped
-        elif ip.sixtofour is not None and not ip.sixtofour.is_global:
-            return False
-
-    return bool(
-        ip.is_global
-        and not (
-            ip.is_private
-            or ip.is_loopback
-            or ip.is_link_local
-            or ip.is_multicast
-            or ip.is_reserved
-            or ip.is_unspecified
-        )
-    )
 
 
 def validate_fetch_url(
@@ -379,18 +334,18 @@ class SafeHttpFetcher:
             raise ValueError("max_redirects must be >= 0")
 
         self._owns_client = client is None
-        # Disable automatic redirects so every Location hop is SSRF-checked first.
+        self._dns_resolver: DnsResolver = dns_resolver or default_dns_resolver
+        # Disable automatic redirects and pin resolved TCP IPs to defeat DNS rebinding.
         self._client = (
             client
             if client is not None
-            else httpx.Client(
+            else create_pinned_httpx_client(
                 timeout=timeout,
-                follow_redirects=False,
-                trust_env=False,
                 headers={"User-Agent": DEFAULT_USER_AGENT},
+                dns_resolver=self._dns_resolver,
+                on_blocked=SsrfBlockedError,
             )
         )
-        self._dns_resolver: DnsResolver = dns_resolver or default_dns_resolver
         self._max_bytes = max_bytes
         self._max_redirects = max_redirects
 

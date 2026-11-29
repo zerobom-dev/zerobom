@@ -1,0 +1,25 @@
+{
+  "schema_version": "1.6.7",
+  "id": "OSV-2026-WITHDRAWN",
+  "modified": "2026-05-05T12:00:00Z",
+  "published": "2026-05-01T12:00:00Z",
+  "withdrawn": "2026-05-05T12:00:00Z",
+  "summary": "False-positive withdrawn record",
+  "affected": [
+    {
+      "package": {
+        "ecosystem": "PyPI",
+        "name": "requests",
+        "purl": "pkg:pypi/requests"
+      },
+      "ranges": [
+        {
+          "type": "ECOSYSTEM",
+          "events": [
+            {"introduced": "0"}
+          ]
+        }
+      ]
+    }
+  ]
+}

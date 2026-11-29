@@ -20,6 +20,7 @@ Key invariants:
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -113,6 +114,7 @@ _DISTRO_CODENAME_ALIASES: dict[str, str] = {
     "ubuntu-noble": "ubuntu-24.04",
 }
 _TWO_PART_RELEASE_DISTROS: frozenset[str] = frozenset({"ubuntu", "alpine"})
+_logger = logging.getLogger(__name__)
 
 
 def _has_control_chars(value: str) -> bool:
@@ -1186,6 +1188,51 @@ def compile_osv_advisory(
     )
 
 
+def _compile_sorted_osv_intervals(
+    ecosystem: str,
+    events: Sequence[OsvRangeEvent],
+) -> tuple[list[tuple[str, OsvRangeEvent | None]], list[str]]:
+    """Sort OSV range events in ecosystem version order and pair into intervals + limits."""
+    limits: list[str] = []
+    origin_intros: list[OsvRangeEvent] = []
+    timed_events: list[tuple[Any, int, OsvRangeEvent]] = []
+
+    for event in events:
+        if event.limit is not None:
+            if event.limit != "*":
+                limits.append(event.limit)
+            continue
+        if event.introduced == "0":
+            origin_intros.append(event)
+            continue
+        if event.introduced is not None:
+            timed_events.append((parse_ecosystem_version(ecosystem, event.introduced), 0, event))
+        elif event.last_affected is not None:
+            timed_events.append((parse_ecosystem_version(ecosystem, event.last_affected), 1, event))
+        elif event.fixed is not None:
+            timed_events.append((parse_ecosystem_version(ecosystem, event.fixed), 2, event))
+
+    timed_events.sort(key=lambda item: (item[0], item[1]))
+    ordered_events: list[OsvRangeEvent] = [*origin_intros, *(ev for _, _, ev in timed_events)]
+
+    intervals: list[tuple[str, OsvRangeEvent | None]] = []
+    open_introduced: str | None = None
+    for event in ordered_events:
+        if event.introduced is not None:
+            if open_introduced is None:
+                open_introduced = event.introduced
+        elif (
+            event.fixed is not None or event.last_affected is not None
+        ) and open_introduced is not None:
+            intervals.append((open_introduced, event))
+            open_introduced = None
+
+    if open_introduced is not None:
+        intervals.append((open_introduced, None))
+
+    return intervals, limits
+
+
 def _split_osv_intervals(
     events: Sequence[OsvRangeEvent],
 ) -> list[tuple[str, OsvRangeEvent | None]]:
@@ -1194,10 +1241,11 @@ def _split_osv_intervals(
     open_introduced: str | None = None
 
     for event in events:
+        if event.limit is not None:
+            continue
         if event.introduced is not None:
-            if open_introduced is not None:
-                intervals.append((open_introduced, None))
-            open_introduced = event.introduced
+            if open_introduced is None:
+                open_introduced = event.introduced
         elif open_introduced is not None:
             intervals.append((open_introduced, event))
             open_introduced = None
@@ -1215,55 +1263,74 @@ def is_version_in_osv_range(
 ) -> bool:
     """Deterministically evaluate whether ``installed_version`` falls within an :class:`OsvRange`.
 
+    Follows the OSV specification timeline algorithm:
+    - Sorts ``events`` ascending by ecosystem-native ``univers`` version precedence (with
+      ``introduced: "0"`` ordered strictly first).
+    - Skips ``GIT`` ranges cleanly with a diagnostic warning.
+    - Enforces any concrete ``limit`` event as a range-wide upper cap (``< limit``).
+
     Args:
         ecosystem: Ecosystem alias, canonical PURL type, or OSV ecosystem name.
         installed_version: Installed version string from an SBOM or package manifest.
-        osv_range: OSV range containing ``introduced`` / ``fixed`` / ``last_affected`` events.
+        osv_range: OSV range containing ``introduced`` / ``fixed`` / ``last_affected`` / ``limit``.
 
     Returns:
-        ``True`` if ``installed_version`` matches any contiguous interval in ``osv_range``.
+        ``True`` if ``installed_version`` matches any active interval in ``osv_range``.
 
     Raises:
         ValueError: If ``ecosystem`` is unsupported or any version bound fails parsing.
     """
+    if osv_range.type == "GIT":
+        _logger.warning("Skipping unsupported OSV GIT range during ecosystem version evaluation.")
+        return False
+
     range_cls = _get_range_class(ecosystem)
     installed = parse_ecosystem_version(ecosystem, installed_version)
-    intervals = _split_osv_intervals(osv_range.events)
+    intervals, limits = _compile_sorted_osv_intervals(ecosystem, osv_range.events)
+
+    limit_constraints: list[UniversVersionConstraint] = [
+        UniversVersionConstraint(
+            comparator="<",
+            version=parse_ecosystem_version(ecosystem, lim_str),
+        )
+        for lim_str in limits
+    ]
+    for lim_c in limit_constraints:
+        if installed >= lim_c.version:
+            return False
 
     for intro_str, closing_event in intervals:
-        # Handle unbounded origin ("0" with no closing event) explicitly because univers
-        # VersionRange(constraints=[]).contains(...) returns False.
         if intro_str == "0" and closing_event is None:
             return True
 
         constraints: list[UniversVersionConstraint] = []
-        if intro_str != "0":
+        intro_ver = None if intro_str == "0" else parse_ecosystem_version(ecosystem, intro_str)
+        if intro_ver is not None:
             constraints.append(
                 UniversVersionConstraint(
                     comparator=">=",
-                    version=parse_ecosystem_version(ecosystem, intro_str),
+                    version=intro_ver,
                 )
             )
         if closing_event is not None:
             if closing_event.fixed is not None:
+                fixed_ver = parse_ecosystem_version(ecosystem, closing_event.fixed)
+                if intro_ver is not None and intro_ver >= fixed_ver:
+                    continue
                 constraints.append(
                     UniversVersionConstraint(
                         comparator="<",
-                        version=parse_ecosystem_version(ecosystem, closing_event.fixed),
-                    )
-                )
-            elif closing_event.limit is not None:
-                constraints.append(
-                    UniversVersionConstraint(
-                        comparator="<",
-                        version=parse_ecosystem_version(ecosystem, closing_event.limit),
+                        version=fixed_ver,
                     )
                 )
             elif closing_event.last_affected is not None:
+                la_ver = parse_ecosystem_version(ecosystem, closing_event.last_affected)
+                if intro_ver is not None and intro_ver > la_ver:
+                    continue
                 constraints.append(
                     UniversVersionConstraint(
                         comparator="<=",
-                        version=parse_ecosystem_version(ecosystem, closing_event.last_affected),
+                        version=la_ver,
                     )
                 )
 
@@ -1388,18 +1455,31 @@ def _format_affected_ranges(affected: OsvAffected) -> str | None:
     """Format compiled OSV ranges and exact versions as a concise human-readable summary."""
     parts: list[str] = []
     for osv_range in affected.ranges:
-        for intro_str, closing_event in _split_osv_intervals(osv_range.events):
+        if osv_range.type == "GIT":
+            continue
+        limits = [ev.limit for ev in osv_range.events if ev.limit is not None and ev.limit != "*"]
+        try:
+            eco = _resolve_affected_ecosystem(affected.package.ecosystem, affected)
+            intervals, sorted_limits = _compile_sorted_osv_intervals(eco, osv_range.events)
+            limits = sorted_limits
+        except ValueError:
+            intervals = _split_osv_intervals(osv_range.events)
+        limit_suffix = f", <{limits[0]}" if limits else ""
+        for intro_str, closing_event in intervals:
             seg: list[str] = []
             if intro_str != "0":
                 seg.append(f">={intro_str}")
             if closing_event is not None:
                 if closing_event.fixed is not None:
                     seg.append(f"<{closing_event.fixed}")
-                elif closing_event.limit is not None:
-                    seg.append(f"<{closing_event.limit}")
                 elif closing_event.last_affected is not None:
                     seg.append(f"<={closing_event.last_affected}")
-            parts.append(", ".join(seg) if seg else ">=0")
+            rendered = ", ".join(seg) if seg else ">=0"
+            if limit_suffix and rendered == ">=0":
+                rendered = f"<{limits[0]}"
+            elif limit_suffix and closing_event is None:
+                rendered = f"{rendered}{limit_suffix}"
+            parts.append(rendered)
     if affected.versions:
         parts.append(", ".join(f"=={v}" for v in affected.versions))
     return " | ".join(parts) if parts else None

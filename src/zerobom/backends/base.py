@@ -64,6 +64,9 @@ def match_advisory_with_backend(
     Returns:
         Deduplicated tuple of deterministic :class:`MatchResult` records.
     """
+    if advisory.withdrawn is not None:
+        return ()
+
     queries = build_package_queries(advisory)
     if not queries:
         return ()

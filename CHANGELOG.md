@@ -2,6 +2,24 @@
 
 All notable changes to `zerobom` are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.1.2] - 2026-11-29
+
+### Added
+- **Pinned-IP `httpcore` Socket Transport (`zerobom._net`):**
+  - Implemented `PinnedIpNetworkBackend`, `PinnedIpTransport`, and `create_pinned_httpx_client` pinning validated resolved public IP addresses into socket connections at dial time across `SafeHttpFetcher`, `WebhookNotifier`, `SlackNotifier`, `HttpRegistryChecker`, and `OciSbomBackend`, closing DNS-rebinding TOCTOU windows.
+- **Lenient External OSV Consumer & Sorted Interval Compilation (`zerobom.models`, `zerobom.pipeline`, `zerobom.verify.osv_compiler`):**
+  - Added strict-yet-lenient consumer models (`OsvAdvisoryInput`, `OsvAffectedInput`, `OsvRangeInput`, etc.) accepting third-party OSV records with `withdrawn`, `severity`, `related`, `upstream`, missing PURLs, or unsorted `events`, while preserving strict `OsvAdvisory` emission contracts.
+  - Updated `osv_compiler.py` and `OsvRange` to sort multi-event range timelines deterministically via `univers`, apply range-wide `limit` caps, skip empty `[v, v)` intervals, and warn cleanly on `GIT`-only ranges.
+  - Added vendored official OSV `v1.6.7` JSON Schema validation tests and four Hypothesis property-based test suites (`tests/test_properties.py`).
+- **Watch Fault Isolation, Alert Outbox & SQLite Schema Hygiene (`zerobom.ingest`, `zerobom.triage`, `zerobom.cli`, `action.yml`):**
+  - Added `poll_feed_items_isolated`, `watch_feeds_report`, and persistent SQLite `delivery_outbox` retries so single feed/article/sink failures no longer abort remaining feeds or drop queued alerts (`EXIT_PARTIAL_FAILURE = 3`).
+  - Added non-intrusive `fail-on-partial-error: "false"` input to `action.yml` (uploads SARIF, saves state cache, emits `::warning::` on exit code `3`).
+  - Added transactional `PRAGMA user_version` schema migrations and POSIX `0o600` file permission hardening across SQLite state, triage, and PURL cache databases.
+- **Startup Speed, Supply-Chain Security & Governance:**
+  - Extracted stdlib-only `_enums.py` (`SourceTier`, `TriageStatus`) and converted `zerobom`, `zerobom.cli`, and `zerobom.backends` to PEP 562 lazy loading, halving warm `zerobom --help` latency.
+  - Added `--sync-report` in `benchmarks/run_evals.py` with CI drift verification against `benchmarks/REPORT.md`.
+  - Added `.github/workflows/security.yml` (CodeQL, Zizmor, OpenSSF Scorecard), `.github/dependabot.yml`, CI `verify-lowest-direct` & `verify-core-only` jobs, branch-coverage gates, CycloneDX 1.5 release self-SBOM dogfooding, `tests/conftest.py` sdist portability guards, `.github/CODEOWNERS`, `GOVERNANCE.md`, `.pre-commit-config.yaml`, and `CITATION.cff`.
+
 ## [0.1.1] - 2026-11-25
 
 ### Added
