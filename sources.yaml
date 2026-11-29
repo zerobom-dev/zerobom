@@ -8,7 +8,7 @@ version: 1
 feeds:
   # =========================================================================
   # TIER 1 — Primary Original Vulnerability Research & 0-Day Disclosures
-  # Default enabled (19 high-signal OSS, cloud, and pre-CVE feeds)
+  # Default enabled (17 high-signal OSS, cloud, and pre-CVE feeds)
   # =========================================================================
   - name: "Google Project Zero"
     url: "https://projectzero.google/feed.xml"
@@ -19,7 +19,7 @@ feeds:
       - zero-day
 
   - name: "Wiz Research"
-    url: "https://www.wiz.io/feed/rss.xml"
+    url: "https://www.wiz.io/feed/tag/research/rss.xml"
     tier: "tier_1"
     enabled: true
     tags:
@@ -51,14 +51,32 @@ feeds:
       - coordinated-disclosure
       - pre-cve
 
-  - name: "watchTowr Labs"
-    url: "https://labs.watchtowr.com/rss/"
+  - name: "JVN (JPCERT/CC & IPA)"
+    url: "https://jvn.jp/en/rss/jvn.rdf"
     tier: "tier_1"
     enabled: true
     tags:
-      - zero-day
+      - advisories
+      - coordinated-disclosure
       - pre-cve
-      - edge-devices
+
+  - name: "GitHub Security Lab Advisories"
+    url: "https://securitylab.github.com/advisories/feed.xml"
+    tier: "tier_1"
+    enabled: true
+    tags:
+      - open-source
+      - advisories
+      - pre-cve
+
+  - name: "Node.js Security Releases"
+    url: "https://nodejs.org/en/feed/vulnerability.xml"
+    tier: "tier_1"
+    enabled: true
+    tags:
+      - runtime
+      - vendor-advisory
+      - npm
 
   - name: "Qualys Threat Research Unit (TRU)"
     url: "https://blog.qualys.com/vulnerabilities-threat-research/feed"
@@ -77,15 +95,6 @@ feeds:
       - supply-chain
       - npm
       - pypi
-      - malware
-
-  - name: "Aikido Security"
-    url: "https://www.aikido.dev/blog/rss.xml"
-    tier: "tier_1"
-    enabled: true
-    tags:
-      - supply-chain
-      - npm
       - malware
 
   - name: "Sonar Research"
@@ -121,34 +130,6 @@ feeds:
       - open-source
       - cryptography
 
-  - name: "ProjectDiscovery Research"
-    url: "https://projectdiscovery.io/rss.xml"
-    tier: "tier_1"
-    enabled: true
-    tags:
-      - zero-day
-      - poc
-      - web
-
-  - name: "Orca Security Research"
-    url: "https://orca.security/research/"
-    kind: "html_index"
-    url_prefix: "https://orca.security/resources/blog/"
-    tier: "tier_1"
-    enabled: true
-    tags:
-      - cloud
-      - zero-day
-      - open-source
-
-  - name: "Google Threat Intelligence Group (Mandiant & TAG)"
-    url: "https://feeds.feedburner.com/threatintelligence/pvexyqv7v0v"
-    tier: "tier_1"
-    enabled: true
-    tags:
-      - zero-day
-      - itw-exploitation
-
   - name: "Openwall oss-security (SecLists RSS)"
     url: "https://seclists.org/rss/oss-sec.rss"
     tier: "tier_1"
@@ -180,6 +161,43 @@ feeds:
   # =========================================================================
   # TIER 1 (Opt-In) — Additional Research & Specialized Threat Feeds
   # =========================================================================
+  - name: "watchTowr Labs"
+    url: "https://labs.watchtowr.com/rss/"
+    tier: "tier_1"
+    enabled: false
+    tags:
+      - zero-day
+      - pre-cve
+      - edge-devices
+
+  - name: "ProjectDiscovery Research"
+    url: "https://projectdiscovery.io/rss.xml"
+    tier: "tier_1"
+    enabled: false
+    tags:
+      - zero-day
+      - poc
+      - web
+
+  - name: "Orca Security Research"
+    url: "https://orca.security/research/"
+    kind: "html_index"
+    url_prefix: "https://orca.security/resources/blog/"
+    tier: "tier_1"
+    enabled: false
+    tags:
+      - cloud
+      - zero-day
+      - open-source
+
+  - name: "Google Threat Intelligence Group (Mandiant & TAG)"
+    url: "https://feeds.feedburner.com/threatintelligence/pvexyqv7v0v"
+    tier: "tier_1"
+    enabled: false
+    tags:
+      - zero-day
+      - itw-exploitation
+
   - name: "Check Point Research"
     url: "https://research.checkpoint.com/feed/"
     tier: "tier_1"
@@ -199,7 +217,7 @@ feeds:
   - name: "Palo Alto Networks Unit 42"
     url: "https://unit42.paloaltonetworks.com/category/threat-research/feed/"
     tier: "tier_1"
-    enabled: true
+    enabled: false
     tags:
       - threat-research
       - itw-exploitation
@@ -260,8 +278,26 @@ feeds:
 
   # =========================================================================
   # TIER 2 — Vendor, Ecosystem, Supply-Chain & AppSec Research
-  # Default enabled (7 core AppSec / OSS ecosystem feeds)
+  # Default enabled (11 core AppSec / OSS ecosystem feeds)
   # =========================================================================
+  - name: "Aikido Security"
+    url: "https://www.aikido.dev/blog/rss.xml"
+    tier: "tier_2"
+    enabled: true
+    tags:
+      - supply-chain
+      - npm
+      - malware
+
+  - name: "StepSecurity"
+    url: "https://www.stepsecurity.io/blog/rss.xml"
+    tier: "tier_2"
+    enabled: true
+    tags:
+      - ci-cd
+      - github-actions
+      - supply-chain
+
   - name: "PortSwigger Research"
     url: "https://portswigger.net/research/rss"
     tier: "tier_2"
@@ -303,14 +339,6 @@ feeds:
       - appsec
       - open-source
 
-  - name: "Cloudflare Security Blog"
-    url: "https://blog.cloudflare.com/tag/security/rss/"
-    tier: "tier_2"
-    enabled: true
-    tags:
-      - open-source
-      - zero-day
-
   - name: "Tenable Research Advisories"
     url: "https://www.tenable.com/security/research/feed"
     tier: "tier_2"
@@ -319,9 +347,55 @@ feeds:
       - advisories
       - coordinated-disclosure
 
+  - name: "Sansec Research"
+    url: "https://sansec.io/research"
+    kind: "html_index"
+    url_prefix: "https://sansec.io/research/"
+    tier: "tier_2"
+    enabled: true
+    tags:
+      - packagist
+      - php
+      - magento
+      - supply-chain
+
+  - name: "X41 D-Sec"
+    url: "https://x41-dsec.de/feed.xml"
+    tier: "tier_2"
+    enabled: true
+    tags:
+      - open-source
+      - audits
+      - ai-infra
+
+  - name: "OSTIF Audits"
+    url: "https://ostif.org/feed/"
+    tier: "tier_2"
+    enabled: true
+    tags:
+      - open-source
+      - audits
+
+  - name: "Cloudflare Zero Wire"
+    url: "https://radar.cloudflare.com/zero-wire/rss/"
+    tier: "tier_1"
+    enabled: true
+    tags:
+      - open-source
+      - zero-day
+
+
   # =========================================================================
   # TIER 2 (Opt-In) — Extended Vendor, Ecosystem & Sector Feeds
   # =========================================================================
+  - name: "Cloudflare Security Blog"
+    url: "https://blog.cloudflare.com/tag/security/rss/"
+    tier: "tier_2"
+    enabled: false
+    tags:
+      - open-source
+      - zero-day
+
   - name: "Checkmarx Zero"
     url: "https://checkmarx.com/feed/"
     tier: "tier_2"
@@ -345,14 +419,6 @@ feeds:
     tags:
       - supply-chain
       - open-source
-
-  - name: "StepSecurity"
-    url: "https://www.stepsecurity.io/blog/rss.xml"
-    tier: "tier_2"
-    enabled: false
-    tags:
-      - ci-cd
-      - github-actions
 
   - name: "Aqua Security Research (Nautilus)"
     url: "https://www.aquasec.com/category/research/feed/"
@@ -390,7 +456,7 @@ feeds:
   - name: "Rapid7 Blog"
     url: "https://www.rapid7.com/rss.xml"
     tier: "tier_2"
-    enabled: true
+    enabled: false
     tags:
       - zero-day
       - itw-exploitation
@@ -491,7 +557,7 @@ feeds:
   - name: "Microsoft Security Blog"
     url: "https://www.microsoft.com/en-us/security/blog/feed/"
     tier: "tier_2"
-    enabled: true
+    enabled: false
     tags:
       - advisories
       - zero-day
@@ -518,7 +584,7 @@ feeds:
     kind: "html_index"
     url_prefix: "https://semgrep.dev/blog/"
     tier: "tier_2"
-    enabled: true
+    enabled: false
     tags:
       - open-source
       - supply-chain
@@ -548,7 +614,7 @@ feeds:
     kind: "html_index"
     url_prefix: "https://www.sysdig.com/blog/"
     tier: "tier_2"
-    enabled: true
+    enabled: false
     tags:
       - cloud
       - containers
@@ -558,19 +624,19 @@ feeds:
     kind: "html_index"
     url_prefix: "https://www.elastic.co/security-labs/"
     tier: "tier_2"
-    enabled: true
+    enabled: false
     tags:
       - research
       - detection
 
   # =========================================================================
-  # UNKNOWN (Triage-Only, Opt-In) — Mailing Lists & Secondary Security News
+  # UNKNOWN (Triage-Only) — Mailing Lists & Secondary Security News
   # Weight 0.55: claims always cap at TRIAGE for human approval, never AUTO.
   # =========================================================================
   - name: "Full Disclosure"
     url: "https://seclists.org/rss/fulldisclosure.rss"
     tier: "unknown"
-    enabled: false
+    enabled: true
     tags:
       - pre-cve
       - mailing-list
@@ -594,7 +660,7 @@ feeds:
   - name: "The Hacker News"
     url: "https://feeds.feedburner.com/TheHackersNews"
     tier: "unknown"
-    enabled: true
+    enabled: false
     tags:
       - news
       - supply-chain
