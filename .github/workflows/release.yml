@@ -207,7 +207,7 @@ jobs:
       url: https://pypi.org/p/zerobom
     steps:
       - name: Download verified core distributions
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: zerobom-dist
           path: dist
@@ -226,13 +226,13 @@ jobs:
       contents: write
     steps:
       - name: Download verified core distributions
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: zerobom-dist
           path: release-assets
 
       - name: Download CycloneDX 1.5 self-SBOM
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: zerobom-sbom
           path: release-assets
@@ -360,7 +360,7 @@ jobs:
       url: https://pypi.org/p/zerobom-${{ matrix.plugin }}
     steps:
       - name: Download verified cloud plugin distributions
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: zerobom-plugins-dist
           path: dist-plugins
