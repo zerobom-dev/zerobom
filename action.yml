@@ -159,7 +159,7 @@ runs:
 
     - name: Restore zerobom SQLite state
       if: inputs.cache-state == 'true'
-      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: .zerobom/state
         key: zerobom-state-${{ github.repository }}-${{ runner.os }}-${{ github.ref_name }}-${{ github.run_id }}
